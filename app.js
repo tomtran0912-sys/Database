@@ -1,629 +1,179 @@
-(function () {
-  'use strict';
-
-  var KEY = 'so-tay-quotes-v1';
-  var SYNC_KEY = 'so-tay-sync-v1';
-  var PROG_KEY = 'so-tay-progress-v1';
-  var PDFJS_WORKER = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-  // Thẻ khái niệm lấy từ Chương 4 của sổ tay Bonnár, dùng để gợi ý khi gõ thẻ.
-  var CONCEPT_TAGS = [
-    'bildung', 'material-formal-categorial', 'living-musicality', 'musical-reawakening',
-    'intergenerational-transmission', 'internalisation', 'co-regulation', 'musical-mindfulness',
-    'attunement', 'repetition-novelty'
-  ];
-
-  // ---------- Tiện ích ----------
-  function $(s) { return document.querySelector(s); }
-
-  function load(k, d) {
-    try {
-      var v = JSON.parse(localStorage.getItem(k));
-      return v == null ? d : v;
-    } catch (e) { return d; }
-  }
-
-  function esc(s) {
-    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
-      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
-    });
-  }
-
-  function clean(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); }
-
-  function normTag(t) { return t.trim().replace(/^#/, '').toLowerCase().replace(/\s+/g, '-'); }
-
-  function parseTags(s) {
-    var out = [];
-    s.split(',').map(normTag).forEach(function (t) {
-      if (t && out.indexOf(t) < 0) out.push(t);
-    });
-    return out;
-  }
-
-  function uid() {
-    var a = new Uint8Array(12);
-    crypto.getRandomValues(a);
-    return Array.prototype.map.call(a, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
-  }
-
-  function toast(msg) {
-    var t = $('#toast');
-    t.textContent = msg;
-    t.classList.add('show');
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(function () { t.classList.remove('show'); }, 2400);
-  }
-
-  function setStatus(msg, cls) {
-    var s = $('#status');
-    s.textContent = msg;
-    s.className = 'status ' + (cls || '');
-  }
-
-  function isMobile() { return window.matchMedia('(max-width: 820px)').matches; }
-
-  function switchTab(name) {
-    document.querySelectorAll('.tab').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.tab === name);
-    });
-    document.querySelectorAll('.pane').forEach(function (p) {
-      p.classList.toggle('active', p.dataset.pane === name);
-    });
-  }
-
-  function download(name, text, type) {
-    var url = URL.createObjectURL(new Blob([text], { type: type }));
-    var a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1000);
-  }
-
-  // ---------- Dữ liệu ----------
-  var quotes = load(KEY, []).map(function (q) {
-    return Object.assign({ tags: [], pinned: false, deleted: false, created: 0, updated: 0 }, q);
-  });
-  var sync = load(SYNC_KEY, null);
-  var client = null, syncing = false, syncTimer = null;
-
-  var pdfDoc = null, fileMeta = null, progKey = '', pageNum = 1, scale = 1.25;
-  var renderToken = 0, renderTask = null, pendingSel = '', pickDown = false, filterTag = '';
-
-  function live() { return quotes.filter(function (q) { return !q.deleted; }); }
-
-  function persist() {
-    try { localStorage.setItem(KEY, JSON.stringify(quotes)); }
-    catch (e) { toast('Bộ nhớ trình duyệt đã đầy. Hãy xuất JSON để sao lưu.'); }
-  }
-
-  // Lưu, vẽ lại và lên lịch đồng bộ
-  function commit() {
-    persist();
-    render();
-    scheduleSync();
-  }
-
-  function citeText(q) {
-    var head = [q.author, q.year ? '(' + q.year + ')' : ''].filter(Boolean).join(' ');
-    return [head, q.source, q.page ? 'tr. ' + q.page : ''].filter(Boolean).join(', ') || 'Chưa có nguồn';
-  }
-
-  // ---------- Form trích dẫn ----------
-  function resetForm(keepSource) {
-    $('#qId').value = '';
-    ['#qText', '#qPage', '#qNote', '#qTags'].forEach(function (s) { $(s).value = ''; });
-    if (!keepSource) {
-      ['#qSource', '#qAuthor', '#qYear'].forEach(function (s) { $(s).value = ''; });
-    }
-    $('#qWarn').hidden = true;
-  }
-
-  function checkLength() {
-    var n = clean($('#qText').value).split(' ').filter(Boolean).length;
-    var w = $('#qWarn');
-    w.hidden = n <= 40;
-    w.textContent = 'Đoạn trích dài (' + n + ' từ). Chỉ giữ phần cần dùng, phần còn lại nên diễn đạt lại bằng lời của bạn.';
-  }
-
-  function cleanName(n) { return String(n || '').replace(/\.pdf$/i, '').replace(/_/g, ' ').trim(); }
-
-  // Tự điền tên tài liệu, tác giả, năm từ metadata PDF (chỉ điền ô đang trống trừ khi force)
-  function prefillSource(force) {
-    if (!fileMeta) return;
-    var pairs = [
-      ['#qSource', fileMeta.title || cleanName(fileMeta.name)],
-      ['#qAuthor', fileMeta.author],
-      ['#qYear', fileMeta.year]
-    ];
-    pairs.forEach(function (p) {
-      if (force || !$(p[0]).value) $(p[0]).value = p[1] || '';
-    });
-  }
-
-  function fillFromSelection(text, page) {
-    resetForm(true);
-    $('#qText').value = text;
-    $('#qPage').value = page;
-    prefillSource(false);
-    checkLength();
-    if (isMobile()) switchTab('notes');
-    $('#qText').focus();
-  }
-
-  function editQuote(x) {
-    $('#qId').value = x.id;
-    $('#qText').value = x.text;
-    $('#qSource').value = x.source || '';
-    $('#qAuthor').value = x.author || '';
-    $('#qYear').value = x.year || '';
-    $('#qPage').value = x.page || '';
-    $('#qNote').value = x.note || '';
-    $('#qTags').value = x.tags.join(', ');
-    checkLength();
-    switchTab('notes');
-    $('#qText').focus();
-  }
-
-  $('#qText').addEventListener('input', checkLength);
-  $('#qReset').addEventListener('click', function () { resetForm(false); checkLength(); });
-
-  $('#qForm').addEventListener('submit', function (e) {
-    e.preventDefault();
-    var text = clean($('#qText').value);
-    if (!text) { toast('Cần có nội dung trích dẫn.'); return; }
-    var id = $('#qId').value || uid();
-    var page = $('#qPage').value.trim();
-    var dup = live().find(function (q) { return q.id !== id && q.text === text && q.page === page; });
-    if (dup && !confirm('Đã có trích dẫn trùng nội dung và trang. Vẫn lưu?')) return;
-
-    var old = quotes.find(function (q) { return q.id === id; });
-    var rec = Object.assign({}, old, {
-      id: id,
-      text: text,
-      source: $('#qSource').value.trim(),
-      author: $('#qAuthor').value.trim(),
-      year: $('#qYear').value.trim(),
-      page: page,
-      note: $('#qNote').value.trim(),
-      tags: parseTags($('#qTags').value),
-      pinned: old ? !!old.pinned : false,
-      deleted: false,
-      created: old ? old.created : Date.now(),
-      updated: Date.now()
-    });
-    if (old) Object.assign(old, rec); else quotes.push(rec);
-    resetForm(true);
-    checkLength();
-    commit();
-    toast('Đã lưu trích dẫn.');
-  });
-
-  // ---------- Danh sách, lọc, tìm kiếm ----------
-  function cardHtml(x) {
-    var tags = x.tags.length
-      ? '<p class="tagline">' + x.tags.map(function (t) {
-          return '<button type="button" class="tagbtn" data-tag="' + esc(t) + '">#' + esc(t) + '</button>';
-        }).join('') + '</p>'
-      : '';
-    return '<li class="qcard" data-id="' + esc(x.id) + '">' +
-      '<blockquote class="quote">' + esc(x.text) + '</blockquote>' +
-      '<p class="cite">' + esc(citeText(x)) + (x.pinned ? ' · đã ghim' : '') + '</p>' +
-      (x.note ? '<p class="qnote">' + esc(x.note) + '</p>' : '') +
-      tags +
-      '<div class="qrow">' +
-        '<button type="button" data-act="copy">Chép trích dẫn</button>' +
-        '<button type="button" data-act="pin" aria-pressed="' + (!!x.pinned) + '">' + (x.pinned ? 'Bỏ ghim' : 'Ghim') + '</button>' +
-        '<button type="button" data-act="edit">Sửa</button>' +
-        '<button type="button" data-act="del" class="danger-soft">Xóa</button>' +
-      '</div></li>';
-  }
-
-  function renderTags(all) {
-    var counts = {};
-    all.forEach(function (x) {
-      x.tags.forEach(function (t) { counts[t] = (counts[t] || 0) + 1; });
-    });
-    var names = Object.keys(counts).sort();
-    $('#tagChips').innerHTML = names.map(function (t) {
-      return '<button type="button" class="chip" aria-pressed="' + (filterTag === t) + '" data-tag="' + esc(t) + '">#' +
-        esc(t) + ' ' + counts[t] + '</button>';
-    }).join('');
-    var options = CONCEPT_TAGS.concat(names).filter(function (t, i, arr) { return arr.indexOf(t) === i; }).sort();
-    $('#tagList').innerHTML = options.map(function (t) { return '<option value="' + esc(t) + '"></option>'; }).join('');
-  }
-
-  function render() {
-    var q = clean($('#search').value).toLowerCase();
-    var pinnedOnly = $('#onlyPinned').checked;
-    var all = live();
-    var items = all
-      .filter(function (x) { return !filterTag || x.tags.indexOf(filterTag) >= 0; })
-      .filter(function (x) { return !pinnedOnly || x.pinned; })
-      .filter(function (x) {
-        if (!q) return true;
-        return [x.text, x.author, x.source, x.note, x.tags.join(' ')].join(' ').toLowerCase().indexOf(q) >= 0;
-      })
-      .sort(function (a, b) {
-        return ((b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)) || (b.created - a.created);
-      });
-    $('#list').innerHTML = items.length
-      ? items.map(cardHtml).join('')
-      : '<li class="muted">Chưa có trích dẫn nào khớp.</li>';
-    $('#count').textContent = items.length + ' trích dẫn' + (filterTag ? ' · thẻ #' + filterTag : '');
-    renderTags(all);
-  }
-
-  function setTag(t) {
-    filterTag = filterTag === t ? '' : t;
-    render();
-  }
-
-  $('#list').addEventListener('click', function (e) {
-    var tagBtn = e.target.closest('[data-tag]');
-    if (tagBtn) { setTag(tagBtn.dataset.tag); return; }
-    var btn = e.target.closest('[data-act]');
-    if (!btn) return;
-    var card = btn.closest('.qcard');
-    var x = quotes.find(function (q) { return q.id === card.dataset.id; });
-    if (!x) return;
-    var act = btn.dataset.act;
-    if (act === 'copy') copyQuote(x);
-    if (act === 'pin') { x.pinned = !x.pinned; x.updated = Date.now(); commit(); }
-    if (act === 'edit') editQuote(x);
-    if (act === 'del' && confirm('Xóa trích dẫn này? Việc xóa cũng được đồng bộ.')) {
-      x.deleted = true;
-      x.updated = Date.now();
-      commit();
-    }
-  });
-
-  $('#tagChips').addEventListener('click', function (e) {
-    var b = e.target.closest('[data-tag]');
-    if (b) setTag(b.dataset.tag);
-  });
-
-  $('#search').addEventListener('input', render);
-  $('#onlyPinned').addEventListener('change', render);
-
-  function copyQuote(x) {
-    var txt = '\u201C' + x.text + '\u201D \u2014 ' + citeText(x);
-    if (!navigator.clipboard) { toast('Trình duyệt không hỗ trợ sao chép.'); return; }
-    navigator.clipboard.writeText(txt).then(
-      function () { toast('Đã chép trích dẫn kèm nguồn.'); },
-      function () { toast('Trình duyệt chặn sao chép.'); }
-    );
-  }
-
-  // ---------- Xuất và nhập ----------
-  function stamp() { return new Date().toISOString().slice(0, 10); }
-
-  $('#btnJson').addEventListener('click', function () {
-    var body = JSON.stringify({ app: 'so-tay-trich-dan', version: 1, exported: new Date().toISOString(), quotes: live() }, null, 2);
-    download('so-tay-' + stamp() + '.json', body, 'application/json');
-  });
-
-  $('#btnMd').addEventListener('click', function () {
-    var parts = live().map(function (x) {
-      var s = '> ' + x.text.replace(/\n/g, '\n> ') + '\n>\n> \u2014 ' + citeText(x) + '\n\n';
-      if (x.note) s += 'Ghi chú: ' + x.note + '\n\n';
-      if (x.tags.length) s += x.tags.map(function (t) { return '#' + t; }).join(' ') + '\n\n';
-      return s;
-    });
-    download('so-tay-' + stamp() + '.md', '# Sổ tay trích dẫn\n\n' + parts.join('---\n\n'), 'text/markdown');
-  });
-
-  $('#btnImport').addEventListener('click', function () { $('#importFile').click(); });
-
-  $('#importFile').addEventListener('change', async function (e) {
-    var f = e.target.files[0];
-    if (!f) return;
-    try {
-      var data = JSON.parse(await f.text());
-      var incoming = Array.isArray(data) ? data : data.quotes;
-      if (!Array.isArray(incoming)) throw new Error('format');
-      var n = 0;
-      incoming.forEach(function (r) {
-        if (!r || !r.id || !r.text) return;
-        var local = quotes.find(function (q) { return q.id === r.id; });
-        if (!local) {
-          quotes.push(Object.assign({ tags: [], pinned: false, deleted: false, created: Date.now(), updated: 0 }, r));
-          n++;
-        } else if ((r.updated || 0) > (local.updated || 0)) {
-          Object.assign(local, r);
-          n++;
-        }
-      });
-      commit();
-      toast('Đã nhập ' + n + ' trích dẫn mới hoặc được cập nhật.');
-    } catch (err) {
-      toast('File không hợp lệ. Hãy chọn file JSON đã xuất từ ứng dụng này.');
-    }
-    e.target.value = '';
-  });
-
-  // ---------- Đồng bộ Supabase ----------
-  function cfg() { return sync && sync.url && sync.key && sync.hash ? sync : null; }
-
-  async function codeHash(code) {
-    var buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(code));
-    return Array.prototype.map.call(new Uint8Array(buf), function (b) {
-      return b.toString(16).padStart(2, '0');
-    }).join('');
-  }
-
-  function db() {
-    var c = cfg();
-    if (!c || !window.supabase) return null;
-    if (!client || client.sig !== c.url + c.hash) {
-      client = window.supabase.createClient(c.url, c.key, {
-        global: { headers: { 'x-sync-code': c.hash } }
-      });
-      client.sig = c.url + c.hash;
-    }
-    return client;
-  }
-
-  function scheduleSync() {
-    if (!cfg()) { setStatus('Đã lưu cục bộ'); return; }
-    setStatus('Đã lưu cục bộ, chờ đồng bộ…', 'busy');
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(syncNow, 1500);
-  }
-
-  async function syncNow() {
-    var c = cfg();
-    if (!c) return;
-    var sb = db();
-    if (!sb) { setStatus('Không tải được Supabase. Kiểm tra mạng.', 'err'); return; }
-    if (syncing) { clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 2000); return; }
-    syncing = true;
-    setStatus('Đang đồng bộ…', 'busy');
-    try {
-      // Kéo về: bản nào mới hơn (theo updated) thì thắng
-      var pulled = await sb.from('quotes').select('id, payload').eq('sync_code', c.hash);
-      if (pulled.error) throw pulled.error;
-      (pulled.data || []).forEach(function (row) {
-        var r = row.payload;
-        if (!r || !r.id) return;
-        var local = quotes.find(function (q) { return q.id === r.id; });
-        if (!local) quotes.push(r);
-        else if ((r.updated || 0) > (local.updated || 0)) Object.assign(local, r);
-      });
-      // Đẩy lên: gửi toàn bộ, kể cả bản xóa mềm
-      var rows = quotes.map(function (q) {
-        return {
-          id: q.id,
-          sync_code: c.hash,
-          payload: q,
-          updated_at: new Date(q.updated || Date.now()).toISOString()
-        };
-      });
-      if (rows.length) {
-        var pushed = await sb.from('quotes').upsert(rows, { onConflict: 'id' });
-        if (pushed.error) throw pushed.error;
-      }
-      persist();
-      render();
-      setStatus('Đã đồng bộ đám mây', 'ok');
-    } catch (err) {
-      console.error(err);
-      setStatus('Lỗi đồng bộ: ' + (err.message || 'không rõ nguyên nhân'), 'err');
-    } finally {
-      syncing = false;
-    }
-  }
-
-  function genCode() {
-    var a = new Uint8Array(18);
-    crypto.getRandomValues(a);
-    return Array.prototype.map.call(a, function (b) { return (b % 36).toString(36); }).join('');
-  }
-
-  var dlg = $('#syncDlg');
-
-  $('#btnSync').addEventListener('click', function () {
-    var c = sync || {};
-    $('#sUrl').value = c.url || '';
-    $('#sKey').value = c.key || '';
-    $('#sCode').value = c.code || '';
-    dlg.showModal();
-  });
-
-  $('#genCode').addEventListener('click', function () { $('#sCode').value = genCode(); });
-  $('#sClose').addEventListener('click', function () { dlg.close(); });
-
-  $('#sSave').addEventListener('click', async function () {
-    if (!$('#syncForm').reportValidity()) return;
-    var url = $('#sUrl').value.trim().replace(/\/+$/, '');
-    var code = $('#sCode').value.trim();
-    if (!/^https:\/\//.test(url)) { toast('URL phải bắt đầu bằng https://'); return; }
-    if (!crypto.subtle) { toast('Đồng bộ cần mở trang qua https.'); return; }
-    sync = { url: url, key: $('#sKey').value.trim(), code: code, hash: await codeHash(code) };
-    localStorage.setItem(SYNC_KEY, JSON.stringify(sync));
-    client = null;
-    dlg.close();
-    syncNow();
-  });
-
-  $('#sOff').addEventListener('click', function () {
-    sync = null;
-    localStorage.removeItem(SYNC_KEY);
-    client = null;
-    dlg.close();
-    setStatus('Đã lưu cục bộ');
-  });
-
-  // ---------- Đọc PDF (chỉ trong bộ nhớ) ----------
-  if (window.pdfjsLib) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
-  }
-
-  async function openPdf(file) {
-    if (!window.pdfjsLib) { toast('Chưa tải được PDF.js. Kiểm tra kết nối mạng.'); return; }
-    var isPdf = file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name));
-    if (!isPdf) { toast('Chỉ nhận file PDF.'); return; }
-    await clearPdf(true);
-    try {
-      var data = new Uint8Array(await file.arrayBuffer());
-      pdfDoc = await pdfjsLib.getDocument({ data: data }).promise;
-      var meta = await pdfDoc.getMetadata().catch(function () { return null; });
-      var info = (meta && meta.info) || {};
-      var year = ((info.CreationDate || '').match(/D:(\d{4})/) || [])[1] || '';
-      fileMeta = { name: file.name, title: clean(info.Title), author: clean(info.Author), year: year };
-      progKey = file.name + ':' + file.size;
-      var prog = load(PROG_KEY, {});
-      pageNum = Math.min(prog[progKey] || 1, pdfDoc.numPages);
-      $('#pageCount').textContent = pdfDoc.numPages;
-      $('#fileName').textContent = file.name;
-      $('#drop').hidden = true;
-      $('#viewer').hidden = false;
-      prefillSource(false);
-      await renderPage();
-    } catch (err) {
-      console.error(err);
-      toast('Không đọc được file PDF này.');
-      await clearPdf(true);
-    }
-  }
-
-  async function renderPage() {
-    if (!pdfDoc) return;
-    var token = ++renderToken;
-    var page = await pdfDoc.getPage(pageNum);
-    var vp = page.getViewport({ scale: scale });
-    var dpr = window.devicePixelRatio || 1;
-
-    var canvas = $('#canvas');
-    canvas.width = Math.floor(vp.width * dpr);
-    canvas.height = Math.floor(vp.height * dpr);
-    canvas.style.width = vp.width + 'px';
-    canvas.style.height = vp.height + 'px';
-
-    var wrap = $('#page');
-    wrap.style.width = vp.width + 'px';
-    wrap.style.height = vp.height + 'px';
-
-    var tl = $('#textLayer');
-    tl.innerHTML = '';
-    tl.style.width = vp.width + 'px';
-    tl.style.height = vp.height + 'px';
-
-    $('#pageNo').value = pageNum;
-    $('#pickBtn').hidden = true;
-    pendingSel = '';
-
-    if (renderTask) { try { renderTask.cancel(); } catch (e) { /* bỏ qua */ } }
-    renderTask = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp, transform: [dpr, 0, 0, dpr, 0, 0] });
-    try { await renderTask.promise; }
-    catch (e) { if (token !== renderToken) return; throw e; }
-    if (token !== renderToken) return;
-
-    var tc = await page.getTextContent();
-    if (token !== renderToken) return;
-    await pdfjsLib.renderTextLayer({ textContent: tc, container: tl, viewport: vp, textDivs: [] }).promise;
-
-    if (progKey) {
-      var p = load(PROG_KEY, {});
-      p[progKey] = pageNum;
-      localStorage.setItem(PROG_KEY, JSON.stringify(p));
-    }
-  }
-
-  function goto(n) {
-    if (!pdfDoc) return;
-    pageNum = Math.max(1, Math.min(n, pdfDoc.numPages));
-    renderPage();
-  }
-
-  async function clearPdf(silent) {
-    renderToken++;
-    try { if (pdfDoc) await pdfDoc.destroy(); } catch (e) { /* bỏ qua */ }
-    pdfDoc = null;
-    fileMeta = null;
-    progKey = '';
-    pendingSel = '';
-    var c = $('#canvas');
-    c.width = 0;
-    c.height = 0;
-    $('#textLayer').innerHTML = '';
-    $('#pickBtn').hidden = true;
-    $('#viewer').hidden = true;
-    $('#drop').hidden = false;
-    $('#pdfFile').value = '';
-    if (!silent) toast('Đã xóa file PDF khỏi bộ nhớ. Các trích dẫn vẫn được giữ.');
-  }
-
-  $('#prev').addEventListener('click', function () { goto(pageNum - 1); });
-  $('#next').addEventListener('click', function () { goto(pageNum + 1); });
-  $('#pageNo').addEventListener('change', function (e) { goto(parseInt(e.target.value, 10) || 1); });
-  $('#zoomIn').addEventListener('click', function () { scale = Math.min(3, scale + 0.25); renderPage(); });
-  $('#zoomOut').addEventListener('click', function () { scale = Math.max(0.75, scale - 0.25); renderPage(); });
-  $('#clearPdf').addEventListener('click', function () { clearPdf(false); });
-  window.addEventListener('pagehide', function () { clearPdf(true); });
-
-  $('#pdfFile').addEventListener('change', function (e) { openPdf(e.target.files[0]); });
-
-  var drop = $('#drop');
-  ['dragenter', 'dragover'].forEach(function (ev) {
-    drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add('over'); });
-  });
-  ['dragleave', 'drop'].forEach(function (ev) {
-    drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove('over'); });
-  });
-  drop.addEventListener('drop', function (e) { openPdf(e.dataTransfer.files[0]); });
-
-  // Bắt đoạn bôi đen trong lớp văn bản
-  document.addEventListener('selectionchange', function () {
-    if (pickDown) return;
-    var btn = $('#pickBtn');
-    var sel = window.getSelection();
-    var tl = $('#textLayer');
-    if (!pdfDoc || !sel || sel.isCollapsed || !sel.anchorNode || !tl.contains(sel.anchorNode)) {
-      btn.hidden = true;
-      return;
-    }
-    var text = clean(sel.toString());
-    if (!text) { btn.hidden = true; return; }
-    pendingSel = text;
-    var r = sel.getRangeAt(0).getBoundingClientRect();
-    btn.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 220)) + 'px';
-    btn.style.top = Math.min(window.innerHeight - 50, r.bottom + 8) + 'px';
-    btn.hidden = false;
-  });
-
-  var pick = $('#pickBtn');
-  pick.addEventListener('pointerdown', function () { pickDown = true; });
-  pick.addEventListener('pointerup', function () { setTimeout(function () { pickDown = false; }, 400); });
-  pick.addEventListener('click', function () {
-    if (!pendingSel) return;
-    fillFromSelection(pendingSel, String(pageNum));
-    pick.hidden = true;
-    pickDown = false;
-    pendingSel = '';
-    var s = window.getSelection();
-    if (s) s.removeAllRanges();
-  });
-
-  // ---------- Khởi tạo ----------
-  window.addEventListener('online', function () { if (cfg()) syncNow(); });
-  document.addEventListener('visibilitychange', function () {
-    if (!document.hidden && cfg()) syncNow();
-  });
-
-  function init() {
-    resetForm(false);
-    checkLength();
-    render();
-    var c = cfg();
-    if (c) {
-      setStatus('Đã lưu cục bộ · đang kết nối…', 'busy');
-      syncNow();
-    } else {
-      setStatus('Đã lưu cục bộ');
-    }
-  }
-
-  init();
+/* Q's Notebook — vanilla JavaScript; no build step. */
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const $$ = q => [...document.querySelectorAll(q)];
+const on = (id, event, fn) => $(id).addEventListener(event, fn);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const str = v => typeof v === 'string' ? v : v == null ? '' : String(v);
+const norm = s => str(s).normalize('NFKC').toLocaleLowerCase().trim();
+const tags = s => [...new Set((Array.isArray(s) ? s : str(s).split(/[,，、\n]/)).map(x => norm(x).replace(/^#/, '').replace(/\s+/g,'-')).filter(Boolean))];
+const uuid = () => globalThis.crypto?.randomUUID?.() ?? [...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
+const now = () => new Date().toISOString();
+const iso = v => { const d=new Date(v||Date.now()); return Number.isNaN(d.getTime()) ? now() : d.toISOString(); };
+const read = (k,d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const write = (k,v) => localStorage.setItem(k,JSON.stringify(v));
+const DB_KEY='qs-notebook-v2', LANG_KEY='qs-notebook-language', OLD_KEY='so-tay-quotes-v1';
+const DICT = {
+subtitle:['Sổ tay nghiên cứu','研究ノート','Research notebook'],
+notebook:['Trích dẫn','引用ノート','Quotes'],sources:['Tài liệu','文献一覧','Sources'],source:['Tài liệu','文献','Source'],reader:['Đọc PDF','PDF閲覧','PDF reader'],review:['Ôn tập','振り返り','Review'],data:['Nhập / xuất dữ liệu','データ入出力','Import / export'],private:['Lưu trên thiết bị','端末内に保存','Stored on device'],
+notebookDesc:['Đọc, kết nối và phát triển ý tưởng nghiên cứu.','引用を読み、つなぎ、研究の考えを深める。','Read, connect, and develop research ideas.'],sourceDesc:['Quản lý thông tin thư mục một lần cho nhiều trích dẫn.','文献情報を一度登録し、複数の引用に活用できます。','Register a source once and reuse it for multiple quotes.'],readerDesc:['Bôi đen văn bản và lưu trực tiếp vào sổ tay.','文章を選択して引用ノートに保存できます。','Select text and save directly to your notebook.'],reviewDesc:['Gặp lại ba trích dẫn và xem các mối liên hệ giữa ý tưởng.','3件の引用を読み返し、アイデアのつながりを見つける。','Revisit three quotes and discover connections.'],
+total:['Tổng trích dẫn','引用総数','Total quotes'],unused:['Chưa dùng','未使用','Unused'],used:['Đã dùng','使用済み','Used'],search:['Tìm kiếm','検索','Search'],searchPh:['Tìm nguyên văn, bản dịch, tác giả, nhan đề, ghi chú…','原文・翻訳・著者・文献名・メモを検索…','Search quotes, translations, authors, titles, notes…'],sourceSearchPh:['Tìm nhan đề, tác giả, DOI…','文献名・著者・DOIを検索…','Search title, author, DOI…'],topic:['Chủ đề','テーマ','Topic'],role:['Vai trò','論証上の役割','Role'],language:['Ngôn ngữ','言語','Language'],status:['Trạng thái','使用状況','Status'],onlyPinned:['Đã ghim','ピン留め','Pinned'],resetFilters:['Xóa bộ lọc','絞り込みを解除','Clear filters'],cards:['Thẻ','カード','Cards'],table:['Bảng','表','Table'],all:['Tất cả','すべて','All'],results:['{n} / {total} trích dẫn','{n} / {total} 件の引用','{n} / {total} quotes'],
+addQuote:['Trích dẫn mới','新規引用','New quote'],editQuote:['Sửa trích dẫn','引用を編集','Edit quote'],saveQuote:['Lưu trích dẫn','引用を保存','Save quote'],addSource:['Tài liệu mới','文献を追加','New source'],editSource:['Sửa tài liệu','文献を編集','Edit source'],saveSource:['Lưu tài liệu','文献を保存','Save source'],pickSource:['Chọn tài liệu nguồn…','引用元の文献を選択…','Select a source…'],title:['Nhan đề','文献名','Title'],authors:['Tác giả','著者','Authors'],authorsPh:['Ví dụ: Ingold, Tim; Bonnár, Lilli','例：Ingold, Tim; 鵜野祐介','e.g. Ingold, Tim; Bonnár, Lilli'],year:['Năm','出版年','Year'],publication:['Tạp chí / Nhà xuất bản','掲載誌・出版社','Journal / Publisher'],doi:['DOI / URL','DOI / URL','DOI / URL'],fetchDoi:['Tự động lấy thông tin','書誌情報を取得','Fetch metadata'],doiBusy:['Đang lấy thông tin…','取得中…','Fetching…'],doiInvalid:['Nhập DOI hợp lệ (bắt đầu bằng 10.).','有効なDOI（10.から始まる）を入力してください。','Enter a valid DOI beginning with 10.'],doiError:['Không lấy được dữ liệu Crossref. Kiểm tra DOI hoặc nhập thủ công.','Crossrefから取得できませんでした。DOIを確認するか、手動で入力してください。','Crossref lookup failed. Check the DOI or enter metadata manually.'],doiDone:['Đã điền thông tin. Hãy kiểm tra lại.','書誌情報を入力しました。内容を確認してください。','Metadata filled. Please verify it.'],doiOverwrite:['Thay thế các trường có thông tin lấy được từ Crossref?','Crossrefから取得した情報で入力欄を上書きしますか？','Replace fields with available Crossref metadata?'],unknown:['Chưa xác định','未設定','Unspecified'],noSource:['Tài liệu không xác định','文献未設定','Unknown source'],noAuthor:['Khuyết danh','著者不明','Unknown author'],noYear:['không rõ năm','年不明','n.d.'],
+verbatim:['Nguyên văn','原文','Original text'],translation:['Bản dịch / Diễn giải','翻訳・言い換え','Translation / paraphrase'],commentary:['Ghi chú / Phản biện','メモ・批判的考察','Notes / critical commentary'],page:['Trang','ページ','Page'],pagePh:['Ví dụ: 340–341','例：340–341','e.g. 340–341'],usage:['Nơi dùng trong luận văn','論文での使用箇所','Thesis section'],usagePh:['Ví dụ: Chương 2 – Lý thuyết','例：第2章 理論的枠組み','e.g. Chapter 2 – Theory'],tags:['Tag chủ đề (cách nhau bằng dấu phẩy)','テーマタグ（カンマ区切り）','Topic tags (comma-separated)'],tagsPh:['Ingold, chú-ý, thế-hệ','世代論, 注意の教育','Ingold, attention, generations'],related:['Trích dẫn liên quan','関連する引用','Related quotes'],relatedPh:['Tìm trích dẫn để liên kết…','関連付ける引用を検索…','Find a quote to link…'],noRelated:['Chưa có trích dẫn khác phù hợp.','該当する他の引用がありません。','No other matching quotes.'],pin:['Ghim','ピン留め','Pin'],unpin:['Bỏ ghim','ピン解除','Unpin'],copy:['Copy kèm nguồn','出典付きコピー','Copy citation'],edit:['Sửa','編集','Edit'],delete:['Xóa','削除','Delete'],viewQuotes:['Xem trích dẫn','引用を見る','View quotes'],markUsed:['Đánh dấu đã dùng','使用済みにする','Mark used'],markUnused:['Đánh dấu chưa dùng','未使用に戻す','Mark unused'],cancel:['Hủy','キャンセル','Cancel'],close:['Đóng','閉じる','Close'],save:['Lưu','保存','Save'],
+roleDefinition:['Định nghĩa','定義','Definition'],roleSupport:['Ủng hộ','支持・根拠','Supporting evidence'],roleCounter:['Phản biện','反論・批判','Counterargument'],roleData:['Số liệu / dữ liệu','データ・数値','Data'],roleMethod:['Phương pháp','方法論','Methodology'],langVi:['Tiếng Việt','ベトナム語','Vietnamese'],langJa:['Tiếng Nhật','日本語','Japanese'],langEn:['Tiếng Anh','英語','English'],langFr:['Tiếng Pháp','フランス語','French'],langDe:['Tiếng Đức','ドイツ語','German'],langZh:['Tiếng Trung','中国語','Chinese'],langKo:['Tiếng Hàn','韓国語','Korean'],langOther:['Ngôn ngữ khác','その他の言語','Other'],
+emptyQuotes:['Sổ tay chưa có trích dẫn','引用がまだありません','Your notebook is empty'],emptyQuoteDesc:['Thêm trích dẫn đầu tiên hoặc lấy từ PDF.','最初の引用を登録するか、PDFから抽出しましょう。','Add your first quote or capture one from a PDF.'],noMatches:['Không có kết quả phù hợp','一致する結果がありません','No matching results'],noMatchesDesc:['Thử xóa bộ lọc hoặc đổi từ khóa.','絞り込みを解除するか、検索語を変更してください。','Clear filters or try another search.'],emptySources:['Chưa có tài liệu','文献がまだありません','No sources yet'],emptySourceDesc:['Thêm nguồn để tái sử dụng thông tin thư mục.','文献を登録すると、書誌情報を再利用できます。','Add a source to reuse its bibliographic information.'],emptyReview:['Chưa có trích dẫn để ôn tập','振り返る引用がありません','No quotes to review'],shuffle:['Lấy 3 trích dẫn khác','3件を再抽選','Draw 3 quotes'],sourceQuotes:['{n} trích dẫn','引用 {n} 件','{n} quotes'],
+saved:['Đã lưu trên thiết bị','端末に保存済み','Saved locally'],saveFailed:['Không lưu được vào trình duyệt. Hãy xuất JSON ngay.','端末に保存できません。すぐにJSONをエクスポートしてください。','Local save failed. Export JSON now.'],quoteSaved:['Đã lưu trích dẫn.','引用を保存しました。','Quote saved.'],sourceSaved:['Đã lưu tài liệu.','文献を保存しました。','Source saved.'],copied:['Đã copy kèm nguồn.','出典付きでコピーしました。','Citation copied.'],copyFailed:['Không thể tự động copy. Hãy copy từ hộp văn bản.','自動コピーできません。表示されたテキストをコピーしてください。','Automatic copy failed. Copy the text manually.'],deleteQuote:['Xóa trích dẫn này và liên kết tới nó?','この引用と参照リンクを削除しますか？','Delete this quote and its links?'],deleteSource:['Xóa tài liệu này?','この文献を削除しますか？','Delete this source?'],hasQuotes:['Không thể xóa tài liệu đang có trích dẫn.','引用がある文献は削除できません。','Cannot delete a source with quotes.'],duplicate:['Đã có trích dẫn cùng nội dung và trang. Vẫn lưu?','同じ内容・ページの引用があります。保存しますか？','A quote with the same text and page exists. Save anyway?'],duplicateSource:['Đã có tài liệu cùng DOI. Hãy dùng nguồn hiện có.','同じDOIの文献が登録済みです。既存の文献を使用してください。','A source with this DOI already exists. Use it instead.'],required:['Hãy nhập nội dung bắt buộc.','必須項目を入力してください。','Please fill required fields.'],
+dropTitle:['Mở tài liệu PDF','PDFを開く','Open a PDF'],dropDesc:['Kéo thả hoặc chọn một file PDF trên thiết bị.','PDFファイルをドラッグ＆ドロップ、または選択します。','Drag and drop or select a PDF on your device.'],choosePdf:['Chọn PDF','PDFを選択','Choose PDF'],pdfPrivacy:['PDF chỉ được xử lý trong bộ nhớ, không gửi lên máy chủ.','PDFはメモリ内のみで処理され、サーバーに送信されません。','PDF is processed only in memory, never uploaded.'],closePdf:['Đóng PDF','PDFを閉じる','Close PDF'],prev:['Trang trước','前のページ','Previous page'],next:['Trang sau','次のページ','Next page'],zoomOut:['Thu nhỏ','縮小','Zoom out'],zoomIn:['Phóng to','拡大','Zoom in'],fit:['Vừa khung','幅に合わせる','Fit width'],pdfHelp:['Bôi đen chữ bằng chuột hoặc chạm giữ. PDF dạng ảnh quét cần OCR trước.','マウスまたは長押しで文字を選択します。画像のみのPDFには事前のOCRが必要です。','Select text with mouse or long press. Scanned PDFs require OCR first.'],saveSelection:['Lưu trích dẫn này','選択範囲を引用として保存','Save this selection'],pdfLoading:['Đang mở PDF…','PDFを読み込み中…','Opening PDF…'],pdfError:['Không mở được PDF. Kiểm tra file hoặc kết nối để tải PDF.js.','PDFを開けません。ファイルやPDF.jsの通信環境を確認してください。','Could not open PDF. Check the file and PDF.js network access.'],pdfOnly:['Vui lòng chọn file PDF.','PDFファイルを選択してください。','Select a PDF file.'],pdfClosed:['Đã giải phóng PDF khỏi bộ nhớ.','PDFをメモリから解放しました。','PDF released from memory.'],pdfNoText:['Trang này không có lớp văn bản để chọn.','このページには選択可能なテキストがありません。','This page has no selectable text layer.'],
+exportScope:['Phạm vi xuất','エクスポート範囲','Export scope'],allData:['Toàn bộ dữ liệu','すべてのデータ','All data'],filteredData:['Theo bộ lọc hiện tại','現在の絞り込み結果','Current filtered results'],csvDesc:['Bảng trích dẫn','引用一覧','Quote spreadsheet'],mdDesc:['Sổ tay dạng văn bản','テキスト形式のノート','Text notebook'],bibDesc:['Tài liệu nguồn cho Zotero','Zotero用文献情報','Sources for Zotero'],jsonDesc:['Sao lưu dữ liệu','データバックアップ','Data backup'],importMode:['Chế độ nhập JSON','JSONインポート方式','JSON import mode'],merge:['Gộp dữ liệu','データを統合','Merge data'],replace:['Khôi phục (thay thế)','復元（置き換え）','Restore (replace)'],importJson:['Chọn file JSON','JSONファイルを選択','Choose JSON file'],backupHint:['Hãy sao lưu JSON thường xuyên, nhất là trước khi xóa dữ liệu trình duyệt.','ブラウザデータを削除する前など、定期的にJSONでバックアップしてください。','Back up JSON regularly, especially before clearing browser data.'],restoreConfirm:['Thay thế dữ liệu hiện tại? Các mục không có trong bản sao lưu sẽ bị xóa, kể cả khi đồng bộ.','現在のデータを置き換えますか？バックアップにない項目は削除され、同期にも反映されます。','Replace current data? Items absent from the backup will be deleted, including on sync.'],importError:['JSON không hợp lệ hoặc có trích dẫn thiếu nguồn. Dữ liệu cũ được giữ nguyên.','JSONが無効か、引用元がありません。既存データは変更されません。','Invalid JSON or missing quote source. Existing data is unchanged.'],importDone:['Đã nhập {n} trích dẫn.','引用 {n} 件をインポートしました。','Imported {n} quotes.'],exportDone:['Đã tạo file xuất.','エクスポートファイルを作成しました。','Export file created.'],
+sync:['Đồng bộ','同期','Sync'],syncSettings:['Cài đặt đồng bộ','同期設定','Sync settings'],syncIntro:['Tùy chọn: liên kết project Supabase của bạn và đăng nhập cùng một tài khoản trên các thiết bị. Chỉ dữ liệu văn bản được đồng bộ.','任意：自分のSupabaseプロジェクトを設定し、各端末で同じアカウントにログインします。同期対象はテキストデータのみです。','Optional: connect your own Supabase project and sign in with the same account on each device. Only text data is synced.'],email:['Email','メールアドレス','Email'],password:['Mật khẩu','パスワード','Password'],syncHint:['Chỉ dùng anon/publishable key, không dùng service_role/secret key. Tạo tài khoản riêng trong Supabase trước. Xem hướng dẫn đi kèm.','anon/publishableキーのみ使用し、service_role/secretキーは使用しないでください。事前にSupabaseでユーザーを作成し、付属のガイドを参照してください。','Use only an anon/publishable key, never a service_role/secret key. Create your own user in Supabase first. See the included guide.'],login:['Kết nối & đăng nhập','接続してログイン','Connect & sign in'],syncNow:['Đồng bộ ngay','今すぐ同期','Sync now'],disconnect:['Ngắt kết nối','接続解除','Disconnect'],syncNotConfigured:['Chưa kết nối Supabase.','Supabaseに未接続です。','Supabase not connected.'],syncMissing:['Cần URL HTTPS, anon key, email và mật khẩu.','HTTPSのURL、anonキー、メール、パスワードが必要です。','HTTPS URL, anon key, email and password are required.'],syncing:['Đang đồng bộ…','同期中…','Syncing…'],synced:['Đã đồng bộ','同期済み','Synced'],syncError:['Đồng bộ chưa thành công. Dữ liệu vẫn ở thiết bị.','同期できませんでした。データは端末に残っています。','Sync failed. Data remains on this device.'],syncPending:['Đã lưu · chờ đồng bộ','保存済み・同期待ち','Saved · sync pending'],syncDisconnected:['Đã ngắt kết nối. Dữ liệu cục bộ vẫn được giữ.','接続を解除しました。端末のデータは保持されます。','Disconnected. Local data retained.'],syncAccount:['Tài khoản này khác tài khoản từng đồng bộ. Dữ liệu hiện tại sẽ được gộp vào tài khoản mới. Tiếp tục?','以前の同期アカウントとは異なります。現在のデータを新しいアカウントへ統合しますか？','This differs from the previous sync account. Merge current local data into the new account?'],syncAuth:['Cần đăng nhập lại để đồng bộ.','同期には再ログインが必要です。','Sign in again to sync.'],syncFirst:['Đồng bộ sẽ gửi các trích dẫn và tài liệu hiện có tới project Supabase của bạn. Tiếp tục?','現在の引用と文献情報をSupabaseプロジェクトに送信します。続けますか？','Sync will send current quotes and sources to your Supabase project. Continue?'],
+};
+let lang=read(LANG_KEY,'vi'); if(!['vi','ja','en'].includes(lang))lang='vi';
+const t=(k,p={})=>(DICT[k]?.[['vi','ja','en'].indexOf(lang)]??k).replace(/\{(\w+)\}/g,(_,k)=>p[k]??'');
+const roles={'#dinh-nghia':'roleDefinition','#ung-ho':'roleSupport','#phan-bien':'roleCounter','#so-lieu':'roleData','#phuong-phap':'roleMethod'};
+const languages={vi:'langVi',ja:'langJa',en:'langEn',fr:'langFr',de:'langDe',zh:'langZh',ko:'langKo',other:'langOther','':'unknown'};
+const statuses={'chua-dung':'unused','da-dung':'used'};
+const option=(v,txt)=>'<option value="'+esc(v)+'">'+esc(txt)+'</option>';
+const live = a => a.filter(x=>!x.deleted);
+const getSource=id=>state.sources.find(x=>x.id===id);
+const getQuote=id=>state.quotes.find(x=>x.id===id&&!x.deleted);
+const normalizeSource=(r)=>({id:str(r.id),title:str(r.title).trim(),authors:Array.isArray(r.authors)?r.authors.map(str).join('; '):str(r.authors),year:str(r.year),publication:str(r.publication),doi_url:str(r.doi_url),language:str(r.language).toLowerCase(),updated_at:iso(r.updated_at??r.updated),deleted:!!r.deleted});
+const normalizeQuote=(r)=>({id:str(r.id),source_id:str(r.source_id),verbatim_text:str(r.verbatim_text).trim(),translation_or_paraphrase:str(r.translation_or_paraphrase),page_number:str(r.page_number),commentary:str(r.commentary),topic_tags:tags(r.topic_tags),role_tag:roles[r.role_tag]?r.role_tag:'',status:statuses[r.status]?r.status:'chua-dung',related_quote_ids:[...new Set(Array.isArray(r.related_quote_ids)?r.related_quote_ids.map(str):[])].filter(id=>id!==str(r.id)),created_at:iso(r.created_at??r.created),updated_at:iso(r.updated_at??r.updated),usage_location:str(r.usage_location),pinned:!!r.pinned,deleted:!!r.deleted});
+function migrate(old) {
+ const sources=[],quotes=[],index=new Map();
+ for(const r of old){if(!r||!str(r.text).trim())continue;const title=str(r.source).trim()||'[Untitled source]', authors=str(r.author),year=str(r.year),key=JSON.stringify([norm(title),norm(authors),year]);let s=index.get(key);if(!s){s=normalizeSource({id:uuid(),title,authors,year,updated:r.updated});sources.push(s);index.set(key,s);}
+ quotes.push(normalizeQuote({id:r.id||uuid(),source_id:s.id,verbatim_text:r.text,page_number:r.page,commentary:r.note,topic_tags:r.tags,pinned:r.pinned,deleted:r.deleted,created:r.created,updated:r.updated}));}
+ return {sources,quotes};
+}
+let saved=read(DB_KEY,null);
+let state = saved && Array.isArray(saved.sources)&&Array.isArray(saved.quotes) ? {sources:saved.sources.map(normalizeSource),quotes:saved.quotes.map(normalizeQuote)} : migrate(Array.isArray(read(OLD_KEY,[]))?read(OLD_KEY,[]):[]);
+let viewMode=read('qs-notebook-view','cards'),activeView='notebook',reviewIds=[],relatedSelected=new Set(),sourceTarget='',statusKey='saved',statusClass='ok',storageOK=true;
+function status(k,cls='ok'){statusKey=k;statusClass=cls;$('saveState').textContent=t(k);$('saveState').className='save-state '+cls;if($('syncInfo'))$('syncInfo').textContent=t(k);}
+function toast(k,p){const box=$('toast'),msg=t(k,p);box.textContent=msg;box.hidden=false;clearTimeout(toast.timer);toast.timer=setTimeout(()=>box.hidden=true,3500);if([...document.querySelectorAll('dialog[open]')].length&&box.showPopover){/* dialogs remain modal; status is also updated where needed */}}
+function persist(){try{write(DB_KEY,state);storageOK=true;return true;}catch(e){storageOK=false;status('saveFailed','err');toast('saveFailed');return false;}}
+function commit(){const ok=persist();renderAll();if(ok){if(syncConfigured()){status('syncPending');scheduleSync();}else status('saved');}}
+function setOptions(id,items,initial,keep=true){const el=$(id),prev=keep?el.value:initial;el.innerHTML=items.map(([v,l])=>option(v,l)).join('');if(items.some(x=>x[0]===prev))el.value=prev;else if(initial!==undefined)el.value=initial;}
+function refreshOptions(){
+ const sourceItems=live(state.sources).sort((a,b)=>a.title.localeCompare(b.title,lang)).map(s=>[s.id,s.title+(s.year?' · '+s.year:'')]);
+ const allTags=[...new Set(live(state.quotes).flatMap(q=>q.topic_tags))].sort();
+ setOptions('filterSource',[['',t('all')],...sourceItems],'');
+ setOptions('filterTopic',[['',t('all')],...allTags.map(x=>[x,'#'+x])],'');
+ setOptions('filterRole',[['',t('all')],...Object.entries(roles).map(([v,k])=>[v,t(k)])],'');
+ const availableLangs=[...new Set(live(state.sources).map(s=>s.language))];
+ setOptions('filterLang',[['',t('all')],...availableLangs.map(v=>[v||'_unknown',t(languages[v]??v)])],'');
+ setOptions('filterStatus',[['',t('all')],...Object.entries(statuses).map(([v,k])=>[v,t(k)])],'');
+ setOptions('qSource',[['',t('pickSource')],...sourceItems],'');
+ setOptions('pdfSource',[['',t('pickSource')],...sourceItems],'');
+ setOptions('qRole',[['',t('unknown')],...Object.entries(roles).map(([v,k])=>[v,t(k)])],'');
+ setOptions('qStatus',Object.entries(statuses).map(([v,k])=>[v,t(k)]),'chua-dung');
+ const extra=availableLangs.filter(v=>!(v in languages));setOptions('sLang',[...Object.entries(languages).map(([v,k])=>[v,t(k)]),...extra.map(v=>[v,v])],'');
+ $('tagSuggestions').innerHTML=allTags.map(x=>option(x,'')).join('');
+}
+function localized(){document.documentElement.lang=lang;$('uiLang').value=lang;$$('[data-i]').forEach(x=>x.textContent=t(x.dataset.i));$$('[data-ph]').forEach(x=>x.placeholder=t(x.dataset.ph));$$('[data-aria]').forEach(x=>{x.setAttribute('aria-label',t(x.dataset.aria));if(x.tagName==='BUTTON')x.title=t(x.dataset.aria);});$('nav').setAttribute('aria-label',t('notebook'));$('uiLang').setAttribute('aria-label',t('language'));$('quoteHeading').textContent=t($('quoteId').value?'editQuote':'addQuote');$('sourceHeading').textContent=t($('sourceId').value?'editSource':'addSource');status(statusKey,statusClass);renderAll();renderRelated();}
+function navigate(view){if(!['notebook','sources','pdf','review'].includes(view))view='notebook';activeView=view;$$('.view').forEach(e=>e.hidden=e.id!==view);$$('[data-view]').forEach(b=>{b.classList.toggle('active',b.dataset.view===view);b.setAttribute('aria-current',b.dataset.view===view?'page':'false');});if(view==='review'&&!reviewIds.length)shuffleReview();if(view==='pdf'&&pdfDoc&&fitWidth)renderPdfPage().catch(pdfError);if(location.hash!=='#'+view){try{history.replaceState(null,'','#'+view);}catch{location.hash=view;}}}
+function filtered(){const search=norm($('search').value).split(/\s+/).filter(Boolean), fs=$('filterSource').value,ft=$('filterTopic').value,fr=$('filterRole').value,fl=$('filterLang').value,st=$('filterStatus').value, pin=$('onlyPinned').checked;return live(state.quotes).filter(q=>{const s=getSource(q.source_id)||{};const hay=norm([q.verbatim_text,q.translation_or_paraphrase,q.commentary,q.usage_location,q.topic_tags.join(' '),s.authors,s.title,s.publication].join(' '));return search.every(x=>hay.includes(x))&&(!fs||q.source_id===fs)&&(!ft||q.topic_tags.includes(ft))&&(!fr||q.role_tag===fr)&&(!fl||(s.language||'_unknown')===fl)&&(!st||q.status===st)&&(!pin||q.pinned);}).sort((a,b)=>Number(b.pinned)-Number(a.pinned)||b.created_at.localeCompare(a.created_at));}
+const authorYear=q=>{const s=getSource(q.source_id)||{};return [s.authors||t('noAuthor'),s.year||t('noYear')].join(', ');};
+const cite=q=>{const s=getSource(q.source_id)||{};return [s.authors,s.year,s.title||t('noSource'),q.page_number?(lang==='vi'?'tr. ':lang==='ja'?'p. ':'p. ')+q.page_number:''].filter(Boolean).join(' · ');};
+const citation=q=>{let p=q.page_number?(lang==='vi'?'tr. ':'p. ')+q.page_number:'';return '“'+q.verbatim_text+'” ('+authorYear(q)+(p?', '+p:'')+')';};
+const label=(k,v)=>'<div class="block-label">'+esc(t(k))+'</div>'+esc(v);
+function action(k,a,id,cls=''){return '<button type="button" data-act="'+a+'" data-id="'+esc(id)+'" class="'+cls+'">'+esc(t(k))+'</button>';}
+function card(q){const s=getSource(q.source_id)||{},links=q.related_quote_ids.map(getQuote).filter(Boolean);return '<article class="quote-card" id="q-'+esc(q.id)+'"><div class="quote-meta"><div><span class="pill '+(q.status==='da-dung'?'used':'')+'">'+esc(t(statuses[q.status]))+'</span> '+(q.role_tag?'<span class="pill">'+esc(t(roles[q.role_tag]))+'</span>':'')+'</div>'+(q.pinned?'<span class="pill used">◆ '+esc(t('pin'))+'</span>':'')+'</div><blockquote class="original">'+esc(q.verbatim_text)+'</blockquote><div class="cite">'+esc(cite(q))+'</div>'+(q.translation_or_paraphrase?'<div class="translation">'+label('translation',q.translation_or_paraphrase)+'</div>':'')+(q.commentary?'<div class="note">'+label('commentary',q.commentary)+'</div>':'')+(q.usage_location?'<div class="cite">'+esc(t('usage'))+': '+esc(q.usage_location)+'</div>':'')+'<div class="tag-line">'+q.topic_tags.map(x=>'<button class="tag" data-tag="'+esc(x)+'">#'+esc(x)+'</button>').join('')+'</div>'+(links.length?'<div class="related-links">'+esc(t('related'))+links.map(x=>'<button data-act="related" data-id="'+esc(x.id)+'">'+esc(x.verbatim_text.slice(0,85))+(x.verbatim_text.length>85?'…':'')+'</button>').join('')+'</div>':'')+'<div class="card-actions">'+action('copy','copy',q.id)+action(q.status==='da-dung'?'markUnused':'markUsed','toggleStatus',q.id)+action(q.pinned?'unpin':'pin','pin',q.id)+action('edit','edit',q.id)+action('delete','delete',q.id,'danger')+'</div></article>';}
+function empty(title,desc,actionId,actionKey){return '<div class="empty"><strong>'+esc(t(title))+'</strong><div>'+esc(t(desc))+'</div>'+(actionId?'<button class="primary" data-empty="'+actionId+'">'+esc(t(actionKey))+'</button>':'')+'</div>';}
+function renderQuotes(){const all=live(state.quotes),list=filtered();$('navQuotes').textContent=all.length;$('navSources').textContent=live(state.sources).length;$('totalQuotes').textContent=all.length;$('totalUsed').textContent=all.filter(q=>q.status==='da-dung').length;$('totalUnused').textContent=all.filter(q=>q.status!=='da-dung').length;$('resultCount').textContent=t('results',{n:list.length,total:all.length});$('cardsBtn').setAttribute('aria-pressed',viewMode!=='table');$('tableBtn').setAttribute('aria-pressed',viewMode==='table');
+ if(!list.length){$('quoteList').innerHTML=all.length?empty('noMatches','noMatchesDesc','clear','resetFilters'):empty('emptyQuotes','emptyQuoteDesc','quote','addQuote');return;}
+ if(viewMode==='table'){$('quoteList').innerHTML='<div class="table-wrap"><table><thead><tr>'+['source','verbatim','translation','page','topic','role','status','commentary','usage','edit'].map(k=>'<th>'+esc(t(k))+'</th>').join('')+'</tr></thead><tbody>'+list.map(q=>'<tr><td>'+esc(cite(q))+'</td><td>'+esc(q.verbatim_text)+'</td><td>'+esc(q.translation_or_paraphrase)+'</td><td>'+esc(q.page_number)+'</td><td>'+esc(q.topic_tags.map(x=>'#'+x).join(' '))+'</td><td>'+esc(t(roles[q.role_tag]||'unknown'))+'</td><td>'+esc(t(statuses[q.status]))+'</td><td>'+esc(q.commentary)+'</td><td>'+esc(q.usage_location)+'</td><td><div class="card-actions">'+action('copy','copy',q.id)+action('edit','edit',q.id)+action(q.status==='da-dung'?'markUnused':'markUsed','toggleStatus',q.id)+action('delete','delete',q.id,'danger')+'</div></td></tr>').join('')+'</tbody></table></div>';}
+ else $('quoteList').innerHTML='<div class="quote-grid">'+list.map(card).join('')+'</div>';
+}
+function safeUrl(v){try{const u=new URL(v);return ['http:','https:'].includes(u.protocol)?u.href:'';}catch{return '';}}
+function doiValue(v){let d=str(v).trim().replace(/^doi:\s*/i,'').replace(/^https?:\/\/(?:dx\.)?doi\.org\//i,'');try{d=decodeURIComponent(d);}catch{}return /^10\.\d{4,9}\/\S+$/i.test(d)?d:'';}
+function renderSources(){let term=norm($('sourceSearch').value);const all=live(state.sources),list=all.filter(s=>norm([s.title,s.authors,s.doi_url,s.publication,s.year].join(' ')).includes(term)).sort((a,b)=>a.title.localeCompare(b.title,lang));$('sourceList').innerHTML=list.length?list.map(s=>{let url=safeUrl(s.doi_url)||(doiValue(s.doi_url)?'https://doi.org/'+encodeURI(doiValue(s.doi_url)):'');const n=live(state.quotes).filter(q=>q.source_id===s.id).length;return '<article class="source-card"><div><h3>'+esc(s.title)+'</h3><p class="cite">'+esc([s.authors,s.year,s.publication,t(languages[s.language]??s.language)].filter(Boolean).join(' · '))+'</p>'+(url?'<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(s.doi_url)+'</a>':'')+'<span class="pill">'+esc(t('sourceQuotes',{n}))+'</span></div><div class="card-actions">'+action('viewQuotes','sourceQuotes',s.id)+action('edit','sourceEdit',s.id)+action('delete','sourceDelete',s.id,'danger')+'</div></article>';}).join(''):all.length?empty('noMatches','noMatchesDesc'):empty('emptySources','emptySourceDesc','source','addSource');}
+function shuffleReview(){const list=live(state.quotes).map(q=>q.id);for(let i=list.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[list[i],list[j]]=[list[j],list[i]];}reviewIds=list.slice(0,3);renderReview();}
+function renderReview(){const qs=reviewIds.map(getQuote).filter(Boolean);$('reviewList').innerHTML=qs.length?'<div class="quote-grid">'+qs.map(card).join('')+'</div>':empty('emptyReview','emptyQuoteDesc','quote','addQuote');}
+function renderAll(){refreshOptions();renderQuotes();renderSources();renderReview();}
+function resetFilters(){for(const id of ['search','filterSource','filterTopic','filterRole','filterLang','filterStatus'])$(id).value='';$('onlyPinned').checked=false;renderQuotes();}
+function openDialog(id){const d=$(id);if(!d.open)d.showModal();}
+function closeDialog(id){if($(id).open)$(id).close();}
+function quoteForm(q=null,seed={}){$('quoteForm').reset();refreshOptions();$('quoteId').value=q?.id||'';$('quoteHeading').textContent=t(q?'editQuote':'addQuote');$('qSource').value=q?.source_id||seed.source_id||'';$('qText').value=q?.verbatim_text||seed.text||'';$('qTranslation').value=q?.translation_or_paraphrase||'';$('qPage').value=q?.page_number||seed.page||'';$('qRole').value=q?.role_tag||'';$('qStatus').value=q?.status||'chua-dung';$('qUsage').value=q?.usage_location||'';$('qNote').value=q?.commentary||'';$('qTags').value=q?.topic_tags.join(', ')||'';$('qPinned').checked=!!q?.pinned;relatedSelected=new Set(q?.related_quote_ids||[]);$('relatedSearch').value='';renderRelated();openDialog('quoteDialog');}
+function renderRelated(){const term=norm($('relatedSearch').value),id=$('quoteId').value;let list=live(state.quotes).filter(q=>q.id!==id&&norm(q.verbatim_text+' '+cite(q)).includes(term));$('relatedChoices').innerHTML=list.length?list.map(q=>'<label><input type="checkbox" data-related="'+esc(q.id)+'" '+(relatedSelected.has(q.id)?'checked':'')+'><span>'+esc(q.verbatim_text.slice(0,110))+' · '+esc(cite(q))+'</span></label>').join(''):'<p class="muted small">'+esc(t('noRelated'))+'</p>';}
+function sourceForm(s=null,target='',seed={}){sourceTarget=target;$('sourceForm').reset();refreshOptions();$('sourceId').value=s?.id||'';$('sourceHeading').textContent=t(s?'editSource':'addSource');$('sTitle').value=s?.title||seed.title||'';$('sAuthors').value=s?.authors||seed.authors||'';$('sYear').value=s?.year||'';$('sPublication').value=s?.publication||'';$('sDoi').value=s?.doi_url||'';$('sLang').value=s?.language||'';openDialog('sourceDialog');}
+function changeRecord(q,patch){Object.assign(q,patch,{updated_at:now()});commit();}
+function deleteQuote(q){if(!confirm(t('deleteQuote')))return;const stamp=now();q.deleted=true;q.updated_at=stamp;state.quotes.forEach(x=>{if(x.related_quote_ids.includes(q.id)){x.related_quote_ids=x.related_quote_ids.filter(id=>id!==q.id);x.updated_at=stamp;}});reviewIds=reviewIds.filter(id=>id!==q.id);commit();if(activeView==='review'&&!reviewIds.length)shuffleReview();}
+async function clipboard(q){const content=citation(q);try{let copied=false;if(navigator.clipboard){try{await navigator.clipboard.writeText(content);copied=true;}catch{}}if(!copied){const e=document.createElement('textarea');e.value=content;e.style.position='fixed';e.style.opacity='0';document.body.append(e);e.select();const ok=document.execCommand('copy');e.remove();if(!ok)throw Error();}toast('copied');}catch{prompt(t('copyFailed'),content);}}
+document.addEventListener('click',e=>{let b=e.target.closest('button');if(!b)return;if(b.dataset.close){closeDialog(b.dataset.close);return;}if(b.dataset.view){navigate(b.dataset.view);return;}if(b.dataset.tag){resetFilters();$('filterTopic').value=b.dataset.tag;navigate('notebook');renderQuotes();return;}if(b.dataset.empty){if(b.dataset.empty==='quote')quoteForm();else if(b.dataset.empty==='source')sourceForm();else resetFilters();return;}const a=b.dataset.act,id=b.dataset.id;if(!a)return;const q=getQuote(id),s=getSource(id);if(a==='sourceQuotes'){resetFilters();$('filterSource').value=id;navigate('notebook');renderQuotes();}else if(a==='sourceEdit'&&s)sourceForm(s);else if(a==='sourceDelete'&&s){if(live(state.quotes).some(q=>q.source_id===id)){alert(t('hasQuotes'));return;}if(confirm(t('deleteSource')))changeRecord(s,{deleted:true});}else if(q){if(a==='copy')clipboard(q);if(a==='edit'||a==='related')quoteForm(q);if(a==='pin')changeRecord(q,{pinned:!q.pinned});if(a==='toggleStatus')changeRecord(q,{status:q.status==='da-dung'?'chua-dung':'da-dung'});if(a==='delete')deleteQuote(q);}});
+on('quoteForm','submit',e=>{e.preventDefault();const old=getQuote($('quoteId').value),text=$('qText').value.trim(),source_id=$('qSource').value,page_number=$('qPage').value.trim();if(!text||!getSource(source_id)||getSource(source_id).deleted){alert(t('required'));return;}if(live(state.quotes).some(q=>q.id!==old?.id&&q.source_id===source_id&&q.page_number===page_number&&q.verbatim_text===text)&&!confirm(t('duplicate')))return;const rec=normalizeQuote({id:old?.id||uuid(),source_id,verbatim_text:text,translation_or_paraphrase:$('qTranslation').value,page_number,commentary:$('qNote').value,topic_tags:$('qTags').value,role_tag:$('qRole').value,status:$('qStatus').value,usage_location:$('qUsage').value,related_quote_ids:[...relatedSelected].filter(getQuote),pinned:$('qPinned').checked,created_at:old?.created_at||now(),updated_at:now()});if(old)Object.assign(old,rec);else state.quotes.push(rec);closeDialog('quoteDialog');commit();if(storageOK)toast('quoteSaved');});
+on('sourceForm','submit',e=>{e.preventDefault();const old=getSource($('sourceId').value),title=$('sTitle').value.trim(),doi=doiValue($('sDoi').value),rec=normalizeSource({id:old?.id||uuid(),title,authors:$('sAuthors').value.trim(),year:$('sYear').value.trim(),publication:$('sPublication').value.trim(),doi_url:doi?'https://doi.org/'+doi:$('sDoi').value.trim(),language:$('sLang').value,updated_at:now()});if(!title){alert(t('required'));return;}if(doi&&live(state.sources).some(s=>s.id!==rec.id&&doiValue(s.doi_url).toLowerCase()===doi.toLowerCase())){alert(t('duplicateSource'));return;}if(old)Object.assign(old,rec);else state.sources.push(rec);const target=sourceTarget;closeDialog('sourceDialog');commit();if(target==='quote')$('qSource').value=rec.id;if(target==='pdf')$('pdfSource').value=rec.id;if(storageOK)toast('sourceSaved');});
+on('relatedSearch','input',renderRelated);on('relatedChoices','change',e=>{const id=e.target.dataset.related;if(!id)return;if(e.target.checked)relatedSelected.add(id);else relatedSelected.delete(id);});
+on('newQuote','click',()=>quoteForm());on('newSource','click',()=>sourceForm());on('sourceInQuote','click',()=>sourceForm(null,'quote'));on('sourceSearch','input',renderSources);on('shuffle','click',shuffleReview);on('search','input',renderQuotes);for(const id of ['filterSource','filterTopic','filterRole','filterLang','filterStatus','onlyPinned'])on(id,'change',renderQuotes);on('resetFilters','click',resetFilters);
+for(const [id,mode] of [['cardsBtn','cards'],['tableBtn','table']])on(id,'click',()=>{viewMode=mode;try{write('qs-notebook-view',mode);}catch{}renderQuotes();});
+on('uiLang','change',()=>{lang=$('uiLang').value;try{write(LANG_KEY,lang);}catch{}localized();});
+window.addEventListener('hashchange',()=>navigate(location.hash.slice(1)));
+on('fetchDoi','click',async()=>{const d=doiValue($('sDoi').value);if(!d){alert(t('doiInvalid'));return;}if(['sTitle','sAuthors','sYear','sPublication'].some(id=>$(id).value)&&!confirm(t('doiOverwrite')))return;const b=$('fetchDoi');b.disabled=true;b.textContent=t('doiBusy');const formId=$('sourceId').value;try{const res=await fetch('https://api.crossref.org/works/'+encodeURIComponent(d),{signal:AbortSignal.timeout(20000)});if(!res.ok)throw Error();const m=(await res.json()).message;if(!$('sourceDialog').open||$('sourceId').value!==formId||doiValue($('sDoi').value)!==d)return;const author=(m.author||[]).map(a=>a.name||[a.family,a.given].filter(Boolean).join(', ')).filter(Boolean).join('; ');const year=(m.published?.['date-parts']||m['published-print']?.['date-parts']||m.issued?.['date-parts'])?.[0]?.[0];const pairs={sTitle:m.title?.[0],sAuthors:author,sYear:year,sPublication:m['container-title']?.[0]||m.publisher};for(const [id,v] of Object.entries(pairs))if(v)$(id).value=v;if(m.language&&[...$('sLang').options].some(o=>o.value===m.language))$('sLang').value=m.language;$('sDoi').value='https://doi.org/'+(m.DOI||d);alert(t('doiDone'));}catch{alert(t('doiError'));}finally{b.disabled=false;b.textContent=t('fetchDoi');}});
+// ---------- Portable data: CSV, Markdown, BibTeX, JSON ----------
+function download(ext,body,mime){const url=URL.createObjectURL(new Blob([body],{type:mime+';charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='qs-notebook-'+new Date().toISOString().slice(0,10)+'.'+ext;document.body.append(a);a.click();setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},1000);toast('exportDone');}
+function exportData(scope){const all=scope==='all',quotes=all?live(state.quotes):filtered(),ids=new Set(quotes.map(q=>q.source_id));return {sources:live(state.sources).filter(s=>all||ids.has(s.id)),quotes:quotes.map(q=>({...q,related_quote_ids:q.related_quote_ids.filter(id=>quotes.some(x=>x.id===id))}))};}
+const csvCell=v=>'"'+str(v).replace(/^[\s]*[=+@-]/,m=>"'"+m).replace(/"/g,'""')+'"';
+function csv(data){const fields=['id','source_id','title','authors','year','publication','doi_url','language','verbatim_text','translation_or_paraphrase','page_number','commentary','topic_tags','role_tag','status','related_quote_ids','created_at','usage_location','pinned'];return '\uFEFF'+[fields.join(','),...data.quotes.map(q=>{let s=data.sources.find(s=>s.id===q.source_id)||{};return fields.map(k=>csvCell(Array.isArray(q[k])?q[k].join('; '):q[k]??s[k])).join(',');})].join('\r\n');}
+const mdQuote=s=>str(s).split(/\r?\n/).map(l=>'> '+l).join('\n');
+function markdown(data){return "# Q's Notebook\n\n"+data.quotes.map(q=>{const s=data.sources.find(s=>s.id===q.source_id)||{};return '## '+(s.title||t('noSource'))+'\n\n'+mdQuote(q.verbatim_text)+'\n\n'+citation({...q,verbatim_text:''}).replace(/^“” /,'')+'\n\n'+(q.translation_or_paraphrase?'**'+t('translation')+'**\n\n'+q.translation_or_paraphrase+'\n\n':'')+(q.commentary?'**'+t('commentary')+'**\n\n'+q.commentary+'\n\n':'')+(q.usage_location?'**'+t('usage')+':** '+q.usage_location+'\n\n':'')+q.topic_tags.map(x=>'#'+x).join(' ')+'\n\n'+t('role')+': '+t(roles[q.role_tag]||'unknown')+' · '+t(statuses[q.status])+'\n\n'+(q.related_quote_ids.length?t('related')+': '+q.related_quote_ids.join(', ')+'\n\n':'');}).join('---\n\n');}
+function bibEsc(v){return str(v).replace(/[\\{}%&#_$~^]/g,c=>({'\\':'\\textbackslash{}','{':'\\{','}':'\\}','%':'\\%','&':'\\&','#':'\\#','_':'\\_','$':'\\$','~':'\\textasciitilde{}','^':'\\textasciicircum{}'}[c])).replace(/[\r\n]+/g,' ');}
+function bibtex(data){return data.sources.map((s,i)=>{const d=doiValue(s.doi_url),key='Q'+s.id.replace(/[^a-z0-9]/gi,'').slice(0,18)+'_'+(i+1);const vals={title:s.title,author:s.authors.split(';').map(x=>x.trim()).filter(Boolean).join(' and '),year:s.year,howpublished:s.publication,doi:d,url:safeUrl(s.doi_url),language:s.language};return '@misc{'+key+',\n'+Object.entries(vals).filter(([,v])=>v).map(([k,v])=>'  '+k+' = {'+bibEsc(v)+'}').join(',\n')+'\n}';}).join('\n\n')+'\n';}
+on('dataOpen','click',()=>openDialog('dataDialog'));
+$$('[data-export]').forEach(b=>b.addEventListener('click',()=>{const scope=$('exportScope').value,d=exportData(scope);switch(b.dataset.export){case'csv':download('csv',csv(d),'text/csv');break;case'md':download('md',markdown(d),'text/markdown');break;case'bib':download('bib',bibtex(d),'application/x-bibtex');break;case'json':download('json',JSON.stringify({app:"Q's Notebook",version:2,exported_at:now(),...d},null,2),'application/json');break;}}));
+function validateImport(raw){
+ if(Array.isArray(raw)||(!raw?.sources&&Array.isArray(raw?.quotes))){const arr=Array.isArray(raw)?raw:raw.quotes;if(!arr.every(r=>r&&typeof r.text==='string'&&r.text.trim()))throw Error('format');return migrate(arr);}
+ if(!raw||!Array.isArray(raw.sources)||!Array.isArray(raw.quotes))throw Error('format');
+ const sids=new Set(),qids=new Set();
+ for(const s of raw.sources){if(!s||typeof s.id!=='string'||!s.id||sids.has(s.id)||typeof s.title!=='string'||!s.title.trim())throw Error('source');sids.add(s.id);}
+ for(const q of raw.quotes){if(!q||typeof q.id!=='string'||!q.id||qids.has(q.id)||typeof q.source_id!=='string'||!sids.has(q.source_id)||typeof q.verbatim_text!=='string'||!q.verbatim_text.trim())throw Error('quote');qids.add(q.id);}
+ const sources=raw.sources.map(normalizeSource),quotes=raw.quotes.map(normalizeQuote),activeSources=new Set(live(sources).map(s=>s.id));if(live(quotes).some(q=>!activeSources.has(q.source_id)))throw Error('source');
+ quotes.forEach(q=>q.related_quote_ids=q.related_quote_ids.filter(id=>qids.has(id)));return {sources,quotes};
+}
+function mergeRows(local,incoming){const map=new Map(local.map(x=>[x.id,x]));for(const r of incoming){const l=map.get(r.id);if(!l||r.updated_at>l.updated_at)map.set(r.id,r);}return [...map.values()];}
+function repairLinks(){const active=new Set(live(state.quotes).map(q=>q.id));for(const q of live(state.quotes)){const s=getSource(q.source_id);if(s?.deleted){s.deleted=false;s.updated_at=now();}const next=q.related_quote_ids.filter(id=>active.has(id));if(next.length!==q.related_quote_ids.length){q.related_quote_ids=next;q.updated_at=now();}}}
+on('importBtn','click',()=>$('importFile').click());on('importFile','change',async e=>{const f=e.target.files[0];if(!f)return;try{const incoming=validateImport(JSON.parse(await f.text())),replace=$('importMode').value==='replace';if(replace&&!confirm(t('restoreConfirm')))return;const stamp=now();if(replace){for(const key of ['sources','quotes']){const ids=new Set(incoming[key].map(x=>x.id));state[key]=[...state[key].filter(x=>!ids.has(x.id)).map(x=>({...x,deleted:true,updated_at:stamp})),...incoming[key].map(x=>({...x,updated_at:stamp}))];}}else{state.sources=mergeRows(state.sources,incoming.sources);state.quotes=mergeRows(state.quotes,incoming.quotes);}repairLinks();closeDialog('dataDialog');commit();if(storageOK)toast('importDone',{n:live(incoming.quotes).length});}catch(e){alert(t('importError'));}finally{$('importFile').value='';}});
+
+// ---------- PDF.js: lazy-loaded renderer, no document persistence ----------
+const PDF_CDN='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.10.38/';
+let pdfLib=null,pdfDoc=null,pdfTask=null,pdfMeta=null,pdfPage=1,pdfScale=1,fitWidth=true,renderGeneration=0,openGeneration=0,canvasTask=null,textTask=null,selected=null,selectionLock=false;
+async function pdfLibrary(){if(!pdfLib){pdfLib=await import(PDF_CDN+'pdf.min.mjs');pdfLib.GlobalWorkerOptions.workerSrc=PDF_CDN+'pdf.worker.min.mjs';}return pdfLib;}
+function clearSelection(){selected=null;$('pickBtn').hidden=true;$('captureSelection').disabled=true;const sel=getSelection();if(sel?.anchorNode&&$('textLayer').contains(sel.anchorNode))sel.removeAllRanges();}
+function cancelRender(){renderGeneration++;try{canvasTask?.cancel();}catch{}try{textTask?.cancel();}catch{}canvasTask=textTask=null;clearSelection();}
+async function releasePdf(show=true){openGeneration++;cancelRender();let task=pdfTask,doc=pdfDoc;pdfTask=pdfDoc=pdfMeta=null;try{if(task)await task.destroy();else if(doc)await doc.destroy();}catch{}$('canvas').width=0;$('canvas').height=0;$('textLayer').replaceChildren();$('pdfViewer').hidden=true;$('pdfDrop').hidden=false;$('pdfFile').value='';$('pdfName').textContent='';$('pdfSource').value='';if(show)toast('pdfClosed');}
+function pdfError(e){if(e?.name!=='RenderingCancelledException'&&e?.name!=='AbortException'){console.error('PDF:',e);toast('pdfError');}}
+async function openPdf(file){if(!file)return;if(!/\.pdf$/i.test(file.name)&&file.type!=='application/pdf'){toast('pdfOnly');return;}await releasePdf(false);const generation=++openGeneration;toast('pdfLoading');try{const lib=await pdfLibrary(),bytes=new Uint8Array(await file.arrayBuffer());if(generation!==openGeneration)return;pdfTask=lib.getDocument({data:bytes,isEvalSupported:false,cMapUrl:'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/cmaps/',cMapPacked:true,standardFontDataUrl:'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/standard_fonts/'});const doc=await pdfTask.promise;if(generation!==openGeneration){await doc.destroy();return;}pdfDoc=doc;const metadata=await doc.getMetadata().catch(()=>null);if(generation!==openGeneration)return;const info=metadata?.info||{};pdfMeta={title:str(info.Title).trim()||file.name.replace(/\.pdf$/i,''),authors:str(info.Author)};pdfPage=1;fitWidth=true;pdfScale=1;$('pdfName').textContent=file.name;$('pageCount').textContent=doc.numPages;$('pageNo').max=doc.numPages;$('pdfDrop').hidden=true;$('pdfViewer').hidden=false;const match=live(state.sources).find(s=>norm(s.title)===norm(pdfMeta.title));$('pdfSource').value=match?.id||'';await renderPdfPage();}catch(e){if(generation===openGeneration){pdfError(e);await releasePdf(false);}}}
+async function renderPdfPage(){if(!pdfDoc)return;cancelRender();const generation=renderGeneration,doc=pdfDoc,p=pdfPage;const page=await doc.getPage(p);if(generation!==renderGeneration)return;const natural=page.getViewport({scale:1});if(fitWidth){pdfScale=Math.max(.25,Math.min(2.5,($('pdfStage').clientWidth-26)/natural.width));}const viewport=page.getViewport({scale:pdfScale}),dpr=Math.min(devicePixelRatio||1,2,Math.sqrt(12000000/(viewport.width*viewport.height))),wrapper=$('pdfPage'),canvas=$('canvas'),layer=$('textLayer');wrapper.style.width=viewport.width+'px';wrapper.style.height=viewport.height+'px';wrapper.style.setProperty('--scale-factor',viewport.scale);layer.style.width=viewport.width+'px';layer.style.height=viewport.height+'px';layer.replaceChildren();canvas.width=Math.round(viewport.width*dpr);canvas.height=Math.round(viewport.height*dpr);canvas.style.width=viewport.width+'px';canvas.style.height=viewport.height+'px';$('pageNo').value=p;$('prevPage').disabled=p<=1;$('nextPage').disabled=p>=doc.numPages;const task=page.render({canvasContext:canvas.getContext('2d'),viewport,transform:[dpr,0,0,dpr,0,0]});canvasTask=task;try{await task.promise;}catch(e){if(generation!==renderGeneration)return;throw e;}if(generation!==renderGeneration)return;const tc=await page.getTextContent();if(generation!==renderGeneration)return;const tl=new pdfLib.TextLayer({textContentSource:tc,container:layer,viewport});textTask=tl;await tl.render();if(generation!==renderGeneration)return;if(!tc.items.some(x=>x.str?.trim()))toast('pdfNoText');}
+function goPdf(n){if(!pdfDoc)return;pdfPage=Math.min(pdfDoc.numPages,Math.max(1,Number(n)||1));renderPdfPage().catch(pdfError);}
+on('pdfFile','change',e=>openPdf(e.target.files[0]));on('pdfDrop','dragover',e=>{e.preventDefault();$('pdfDrop').classList.add('over');});on('pdfDrop','dragleave',()=>$('pdfDrop').classList.remove('over'));on('pdfDrop','drop',e=>{e.preventDefault();$('pdfDrop').classList.remove('over');openPdf(e.dataTransfer.files[0]);});
+on('prevPage','click',()=>goPdf(pdfPage-1));on('nextPage','click',()=>goPdf(pdfPage+1));on('pageNo','change',()=>goPdf(parseInt($('pageNo').value,10)));on('zoomIn','click',()=>{fitWidth=false;pdfScale=Math.min(3,pdfScale+.25);renderPdfPage().catch(pdfError);});on('zoomOut','click',()=>{fitWidth=false;pdfScale=Math.max(.25,pdfScale-.25);renderPdfPage().catch(pdfError);});on('fitPage','click',()=>{fitWidth=true;renderPdfPage().catch(pdfError);});on('closePdf','click',()=>releasePdf());
+on('sourceFromPdf','click',()=>sourceForm(null,'pdf',pdfMeta||{}));
+function cleanPdfText(v){return str(v).replace(/\u00ad(?:\r?\n)?/g,'').replace(/([\p{L}])-\s*\r?\n\s*(?=[\p{Ll}])/gu,'$1').replace(/([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])\s*\r?\n\s*(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu,'$1').replace(/[\t\r\n ]+/g,' ').trim();}
+document.addEventListener('selectionchange',()=>{if(selectionLock||activeView!=='pdf')return;const sel=getSelection(),layer=$('textLayer');if(!pdfDoc||!sel||sel.isCollapsed||!sel.rangeCount||!layer.contains(sel.anchorNode)||!layer.contains(sel.focusNode)){if(!selected)$('pickBtn').hidden=true;return;}const text=cleanPdfText(sel.toString());if(!text)return;selected={text,page:String(pdfPage)};$('captureSelection').disabled=false;const r=sel.getRangeAt(0).getBoundingClientRect(),b=$('pickBtn');b.hidden=false;b.style.left=Math.max(8,Math.min(r.left,innerWidth-b.offsetWidth-8))+'px';b.style.top=Math.max(8,Math.min(innerHeight-b.offsetHeight-8,r.bottom+8))+'px';});
+function capture(){if(!selected)return;const seed={...selected,source_id:$('pdfSource').value};clearSelection();selectionLock=false;quoteForm(null,seed);if(!seed.source_id&&pdfMeta)sourceForm(null,'quote',pdfMeta);}
+for(const id of ['pickBtn','captureSelection']){on(id,'pointerdown',()=>{selectionLock=true;});on(id,'pointerup',()=>setTimeout(()=>selectionLock=false,200));on(id,'pointercancel',()=>selectionLock=false);on(id,'click',capture);}
+let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(pdfDoc&&fitWidth&&activeView==='pdf')renderPdfPage().catch(pdfError);},180);});window.addEventListener('pagehide',()=>{if(pdfDoc)releasePdf(false);});
+
+// ---------- Supabase configuration / optional sync module ----------
+// Leave these blank, or configure in the Settings dialog. Never use service_role.
+const SUPABASE_URL='';
+const SUPABASE_ANON_KEY='';
+const SYNC_CONFIG_KEY='qs-notebook-sync-v2', SYNC_ACCOUNT_KEY='qs-notebook-sync-account-v2';
+let syncConfig=read(SYNC_CONFIG_KEY,null)||(SUPABASE_URL&&SUPABASE_ANON_KEY?{url:SUPABASE_URL,key:SUPABASE_ANON_KEY}:null);
+let sbClient=null,sbUrl='',sbKey='',loadingSdk=null,syncTimer=null,syncBusy=false,syncAgain=false,syncEpoch=0;
+function syncConfigured(){return !!(syncConfig?.url&&syncConfig?.key);}
+function loadSupabase(){if(window.supabase?.createClient)return Promise.resolve(window.supabase);if(!loadingSdk)loadingSdk=new Promise((resolve,reject)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js';s.onload=()=>window.supabase?.createClient?resolve(window.supabase):reject(Error('SDK'));s.onerror=()=>{s.remove();reject(Error('SDK'));};document.head.append(s);}).catch(e=>{loadingSdk=null;throw e;});return loadingSdk;}
+async function clientFor(config){if(sbClient&&sbUrl===config.url&&sbKey===config.key)return sbClient;const sdk=await loadSupabase();const client=sdk.createClient(config.url,config.key,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false,storageKey:'qs-notebook-auth-'+new URL(config.url).hostname}});sbClient=client;sbUrl=config.url;sbKey=config.key;return client;}
+function scheduleSync(){clearTimeout(syncTimer);if(syncConfigured())syncTimer=setTimeout(syncNow,1000);}
+async function fetchRows(client,table){const out=[];for(let start=0;;start+=500){const {data,error}=await client.from(table).select('*').order('id',{ascending:true}).range(start,start+499);if(error)throw error;out.push(...data);if(data.length<500)break;}return out;}
+function newerRows(local,remote,owner){const map=new Map(remote.map(x=>[x.id,x]));return local.filter(x=>!map.has(x.id)||x.updated_at>iso(map.get(x.id).updated_at)).map(x=>({...x,owner_id:owner}));}
+async function pushRows(client,table,rows){for(let i=0;i<rows.length;i+=200){const {error}=await client.from(table).upsert(rows.slice(i,i+200),{onConflict:'owner_id,id'});if(error)throw error;}}
+async function syncNow(){if(!syncConfigured())return;if(syncBusy){syncAgain=true;return;}syncBusy=true;const epoch=syncEpoch;status('syncing');try{const client=await clientFor(syncConfig),{data,error}=await client.auth.getSession();if(error)throw error;const user=data.session?.user;if(!user){status('syncAuth','err');return;}const account=syncConfig.url+'|'+user.id;if(read(SYNC_ACCOUNT_KEY,'')!==account){status('syncAuth','err');return;}const remoteSources=await fetchRows(client,'sources'),remoteQuotes=await fetchRows(client,'quotes');if(epoch!==syncEpoch)return;state.sources=mergeRows(state.sources,remoteSources.map(normalizeSource));state.quotes=mergeRows(state.quotes,remoteQuotes.map(normalizeQuote));repairLinks();if(!persist())return;renderAll();const sp=newerRows(state.sources,remoteSources,user.id),qp=newerRows(state.quotes,remoteQuotes,user.id);await pushRows(client,'sources',sp);if(epoch!==syncEpoch)return;await pushRows(client,'quotes',qp);if(epoch===syncEpoch&&storageOK)status('synced');}catch(e){console.error('Sync:',e);if(epoch===syncEpoch)status('syncError','err');}finally{syncBusy=false;if(syncAgain){syncAgain=false;scheduleSync();}}}
+on('syncOpen','click',()=>{$('syncUrl').value=syncConfig?.url||'';$('syncKey').value=syncConfig?.key||'';$('syncEmail').value=syncConfig?.email||'';$('syncPassword').value='';$('syncInfo').textContent=syncConfigured()?t(statusKey):t('syncNotConfigured');openDialog('syncDialog');});
+function invalidKey(key){if(key.startsWith('sb_secret_'))return true;try{const p=JSON.parse(atob(key.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));return p.role==='service_role';}catch{return false;}}
+on('syncLogin','click',async()=>{const url=$('syncUrl').value.trim().replace(/\/+$/,''),key=$('syncKey').value.trim(),email=$('syncEmail').value.trim(),password=$('syncPassword').value;if(!/^https:\/\/[^/]+$/.test(url)||!key||!email||!password||invalidKey(key)){alert(t('syncMissing'));return;}if(syncBusy){alert(t('syncing'));return;}const b=$('syncLogin');b.disabled=true;try{if(!syncConfigured()&&!confirm(t('syncFirst')))return;const previous=syncConfig;const client=await clientFor({url,key});const {data,error}=await client.auth.signInWithPassword({email,password});if(error)throw error;const account=url+'|'+data.user.id,old=read(SYNC_ACCOUNT_KEY,'');if(old&&old!==account&&!confirm(t('syncAccount'))){await client.auth.signOut({scope:'local'});sbClient=null;syncConfig=previous;return;}write(SYNC_ACCOUNT_KEY,account);syncConfig={url,key,email};write(SYNC_CONFIG_KEY,syncConfig);syncEpoch++;$('syncPassword').value='';closeDialog('syncDialog');syncNow();}catch(e){console.error('Auth:',e);status('syncError','err');alert(t('syncError'));}finally{b.disabled=false;}});
+on('syncNow','click',()=>{if(!syncConfigured()){alert(t('syncNotConfigured'));return;}syncNow();});
+on('syncOff','click',async()=>{syncEpoch++;clearTimeout(syncTimer);syncAgain=false;const client=sbClient;syncConfig=null;sbClient=null;try{localStorage.removeItem(SYNC_CONFIG_KEY);if(client)await client.auth.signOut({scope:'local'});}catch{}$('syncPassword').value='';closeDialog('syncDialog');if(storageOK)status('saved');toast('syncDisconnected');});
+window.addEventListener('online',()=>{if(syncConfigured())syncNow();});document.addEventListener('visibilitychange',()=>{if(!document.hidden&&syncConfigured())syncNow();});setInterval(()=>{if(syncConfigured()&&navigator.onLine&&!document.hidden)syncNow();},60000);
+
+// ---------- Startup ----------
+persist();localized();navigate(location.hash.slice(1)||'notebook');if(syncConfigured())syncNow();
 })();

@@ -3,147 +3,141 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Sổ tay trích dẫn</title>
+<meta name="theme-color" content="#f7f6f0">
+<title>Q's Notebook</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-
 <header class="top">
-  <div class="brand">
-    <h1>Sổ tay trích dẫn</h1>
-    <span id="status" class="status">Đã lưu cục bộ</span>
-  </div>
-  <div class="actions">
-    <button type="button" id="btnSync">Đồng bộ</button>
-    <button type="button" id="btnJson">Xuất JSON</button>
-    <button type="button" id="btnMd">Xuất Markdown</button>
-    <button type="button" id="btnImport">Nhập JSON</button>
-    <input type="file" id="importFile" accept=".json,application/json" hidden>
+  <a class="brand" href="#notebook"><span class="mark" aria-hidden="true">Q.</span><span>Q's Notebook<small data-i="subtitle">Sổ tay nghiên cứu</small></span></a>
+  <div class="header-actions"><span id="saveState" class="save-state" role="status"></span>
+    <select id="uiLang" aria-label="Language"><option value="vi">Tiếng Việt</option><option value="ja">日本語</option><option value="en">English</option></select>
+    <button id="syncOpen" class="quiet" data-i="sync">Đồng bộ</button>
   </div>
 </header>
-
-<nav class="tabs" aria-label="Chuyển khung">
-  <button type="button" class="tab active" data-tab="pdf">Đọc PDF</button>
-  <button type="button" class="tab" data-tab="notes">Sổ tay</button>
-</nav>
-
-<main class="layout">
-
-  <section class="pane active" data-pane="pdf" aria-label="Trình đọc PDF">
-    <div id="drop" class="drop">
-      <p>Kéo file PDF vào đây, hoặc <label class="link">chọn file<input type="file" id="pdfFile" accept="application/pdf" hidden></label>.</p>
-      <p class="hint">File chỉ đọc trong bộ nhớ trình duyệt, không tải lên máy chủ nào. Bôi đen một đoạn chữ rồi bấm nút nổi để lưu thành trích dẫn.</p>
+<div class="shell">
+<aside class="sidebar">
+  <nav aria-label="Navigation" id="nav">
+    <button data-view="notebook" class="nav-item active"><span aria-hidden="true">▤</span><span data-i="notebook">Trích dẫn</span><span class="nav-count" id="navQuotes">0</span></button>
+    <button data-view="sources" class="nav-item"><span aria-hidden="true">▱</span><span data-i="sources">Tài liệu</span><span class="nav-count" id="navSources">0</span></button>
+    <button data-view="pdf" class="nav-item"><span aria-hidden="true">▧</span><span data-i="reader">Đọc PDF</span></button>
+    <button data-view="review" class="nav-item"><span aria-hidden="true">↻</span><span data-i="review">Ôn tập</span></button>
+  </nav>
+  <div class="side-bottom">
+    <button id="dataOpen" class="nav-item"><span aria-hidden="true">⇅</span><span data-i="data">Nhập / xuất dữ liệu</span></button>
+    <div class="local-info"><span class="dot"></span><span data-i="private">Lưu trên thiết bị</span></div>
+  </div>
+</aside>
+<main id="main">
+  <section id="notebook" class="view">
+    <div class="section-head"><div><h1 data-i="notebook">Trích dẫn</h1><p data-i="notebookDesc">Đọc, kết nối và phát triển ý tưởng nghiên cứu.</p></div><button class="primary" id="newQuote"><span aria-hidden="true">＋</span> <span data-i="addQuote">Trích dẫn mới</span></button></div>
+    <div class="metrics"><div><span data-i="total">Tổng trích dẫn</span><strong id="totalQuotes">0</strong></div><div><span data-i="unused">Chưa dùng</span><strong id="totalUnused">0</strong></div><div><span data-i="used">Đã dùng</span><strong id="totalUsed">0</strong></div></div>
+    <div class="toolbar panel">
+      <div class="search-wrap"><span aria-hidden="true">⌕</span><input type="search" id="search" data-ph="searchPh" data-aria="search" autocomplete="off" placeholder="Tìm trích dẫn, tác giả, ghi chú…"></div>
+      <div class="filters">
+        <label><span data-i="source">Tài liệu</span><select id="filterSource"></select></label>
+        <label><span data-i="topic">Chủ đề</span><select id="filterTopic"></select></label>
+        <label><span data-i="role">Vai trò</span><select id="filterRole"></select></label>
+        <label><span data-i="language">Ngôn ngữ</span><select id="filterLang"></select></label>
+        <label><span data-i="status">Trạng thái</span><select id="filterStatus"></select></label>
+      </div>
+      <div class="toolbar-bottom"><span id="resultCount" class="muted"></span><label class="inline-check"><input id="onlyPinned" type="checkbox"><span data-i="onlyPinned">Đã ghim</span></label><button id="resetFilters" class="text-button" data-i="resetFilters">Xóa bộ lọc</button><div class="view-switch"><button id="cardsBtn" aria-pressed="true" data-i="cards">Thẻ</button><button id="tableBtn" aria-pressed="false" data-i="table">Bảng</button></div></div>
     </div>
-
-    <div id="viewer" hidden>
-      <div class="bar">
-        <button type="button" id="prev">Trước</button>
-        <label class="pageinput">Trang <input type="number" id="pageNo" min="1" value="1"> / <span id="pageCount">0</span></label>
-        <button type="button" id="next">Sau</button>
-        <button type="button" id="zoomOut" aria-label="Thu nhỏ">−</button>
-        <button type="button" id="zoomIn" aria-label="Phóng to">+</button>
-      </div>
-      <div class="stage">
-        <div class="page" id="page">
-          <canvas id="canvas"></canvas>
-          <div id="textLayer" class="textLayer"></div>
-        </div>
-      </div>
-      <div class="bar">
-        <span id="fileName" class="muted"></span>
-        <button type="button" id="clearPdf" class="danger">Xóa file PDF sau khi trích xong</button>
-      </div>
-    </div>
-
-    <button type="button" id="pickBtn" class="pick" hidden>Lưu thành trích dẫn</button>
+    <div id="quoteList"></div>
   </section>
-
-  <section class="pane" data-pane="notes" aria-label="Sổ tay trích dẫn">
-    <form id="qForm" class="card form" autocomplete="off">
-      <input type="hidden" id="qId">
-      <label>Nội dung trích dẫn nguyên văn
-        <textarea id="qText" rows="4" required></textarea>
-      </label>
-      <p id="qWarn" class="warn" hidden></p>
-      <div class="row3">
-        <label>Tài liệu<input id="qSource"></label>
-        <label>Tác giả<input id="qAuthor"></label>
-        <label>Năm<input id="qYear" inputmode="numeric"></label>
-      </div>
-      <label>Trang hoặc định vị (số trang PDF, sửa nếu khác số in)
-        <input id="qPage" placeholder="Ví dụ: 340 hoặc 340–341">
-      </label>
-      <label>Ghi chú: vì sao lưu đoạn này
-        <textarea id="qNote" rows="2"></textarea>
-      </label>
-      <label>Thẻ chủ đề (cách nhau bằng dấu phẩy)
-        <input id="qTags" list="tagList" placeholder="living-musicality, bildung">
-      </label>
-      <datalist id="tagList"></datalist>
-      <div class="row">
-        <button type="submit" class="primary">Lưu trích dẫn</button>
-        <button type="button" id="qReset">Xóa form</button>
-      </div>
-    </form>
-
-    <div class="toolbar">
-      <input type="search" id="search" placeholder="Tìm trong nội dung, tác giả, ghi chú, thẻ" aria-label="Tìm trích dẫn">
-      <label class="check"><input type="checkbox" id="onlyPinned"> Chỉ mục đã ghim</label>
-    </div>
-    <div id="tagChips" class="chips"></div>
-    <p id="count" class="muted"></p>
-    <ul id="list" class="list"></ul>
+  <section id="sources" class="view" hidden>
+    <div class="section-head"><div><h1 data-i="sources">Tài liệu</h1><p data-i="sourceDesc">Quản lý thông tin thư mục một lần cho nhiều trích dẫn.</p></div><button class="primary" id="newSource"><span aria-hidden="true">＋</span> <span data-i="addSource">Tài liệu mới</span></button></div>
+    <div class="search-wrap source-search"><span aria-hidden="true">⌕</span><input type="search" id="sourceSearch" data-ph="sourceSearchPh" data-aria="search"></div>
+    <div id="sourceList" class="source-list"></div>
   </section>
-
+  <section id="pdf" class="view" hidden>
+    <div class="section-head"><div><h1 data-i="reader">Đọc PDF</h1><p data-i="readerDesc">Bôi đen văn bản và lưu trực tiếp vào sổ tay.</p></div></div>
+    <div id="pdfDrop" class="drop panel">
+      <div class="pdf-icon" aria-hidden="true">PDF</div><h2 data-i="dropTitle">Mở tài liệu PDF</h2><p data-i="dropDesc">Kéo thả hoặc chọn một file PDF trên thiết bị.</p>
+      <label class="primary file-label" for="pdfFile" data-i="choosePdf">Chọn PDF</label><input type="file" id="pdfFile" accept=".pdf,application/pdf" class="visually-hidden">
+      <p class="muted small" data-i="pdfPrivacy">PDF chỉ được xử lý trong bộ nhớ, không gửi lên máy chủ.</p>
+    </div>
+    <div id="pdfViewer" hidden class="panel">
+      <div class="pdf-meta"><strong id="pdfName"></strong><button id="closePdf" data-i="closePdf">Đóng PDF</button></div>
+      <div class="pdf-controls">
+        <label><span data-i="source">Tài liệu</span><select id="pdfSource"></select></label><button id="sourceFromPdf" data-i="addSource">Tài liệu mới</button>
+        <div class="paging"><button id="prevPage" data-aria="prev" title="Previous">‹</button><label class="inline-check"><span data-i="page">Trang</span><input id="pageNo" type="number" min="1" value="1"> / <span id="pageCount"></span></label><button id="nextPage" data-aria="next">›</button><button id="zoomOut" data-aria="zoomOut">−</button><button id="fitPage" data-i="fit">Vừa khung</button><button id="zoomIn" data-aria="zoomIn">＋</button></div>
+      </div>
+      <div id="pdfStage" class="pdf-stage"><div id="pdfPage" class="pdf-page"><canvas id="canvas"></canvas><div id="textLayer" class="textLayer"></div></div></div>
+      <p class="small muted pdf-help" data-i="pdfHelp">Chọn chữ trong PDF bằng chuột hoặc chạm giữ. PDF dạng ảnh quét cần OCR trước.</p>
+      <button id="captureSelection" class="primary" disabled data-i="saveSelection">Lưu trích dẫn này</button>
+    </div>
+    <button id="pickBtn" class="primary pick" hidden data-i="saveSelection">Lưu trích dẫn này</button>
+  </section>
+  <section id="review" class="view" hidden>
+    <div class="section-head"><div><h1 data-i="review">Ôn tập</h1><p data-i="reviewDesc">Gặp lại ba trích dẫn và xem các mối liên hệ giữa ý tưởng.</p></div><button id="shuffle" class="primary" data-i="shuffle">Lấy 3 trích dẫn khác</button></div>
+    <div id="reviewList"></div>
+  </section>
 </main>
+</div>
 
-<dialog id="syncDlg" class="dlg">
-  <form id="syncForm">
-    <h2>Cài đặt đồng bộ</h2>
-    <p class="hint">Dữ liệu chỉ gửi đến project Supabase của bạn. Mã phòng là chìa khóa để đọc dữ liệu, nên giữ bí mật. Máy chủ chỉ nhận bản băm của mã phòng, không nhận mã gốc.</p>
-    <label>SUPABASE_URL
-      <input id="sUrl" type="url" placeholder="https://xxxx.supabase.co" required>
-    </label>
-    <label>SUPABASE_ANON_KEY
-      <input id="sKey" required>
-    </label>
-    <label>SYNC_PASSCODE (ít nhất 16 ký tự)
-      <span class="row">
-        <input id="sCode" minlength="16" required>
-        <button type="button" id="genCode">Tạo mã</button>
-      </span>
-    </label>
-    <details>
-      <summary>SQL tạo bảng quotes (dán vào SQL Editor của Supabase)</summary>
-      <pre>create table if not exists public.quotes (
-  id text primary key,
-  sync_code text not null,
-  payload jsonb not null,
-  updated_at timestamptz not null default now()
-);
-
-create index if not exists quotes_sync_code_idx on public.quotes (sync_code);
-
-alter table public.quotes enable row level security;
-
-drop policy if exists "quotes_by_sync_code" on public.quotes;
-create policy "quotes_by_sync_code" on public.quotes
-  for all
-  using (sync_code = (current_setting('request.headers', true)::json ->> 'x-sync-code'))
-  with check (sync_code = (current_setting('request.headers', true)::json ->> 'x-sync-code'));</pre>
-    </details>
-    <div class="row">
-      <button type="button" id="sSave" class="primary">Lưu và đồng bộ</button>
-      <button type="button" id="sOff">Tắt đồng bộ</button>
-      <button type="button" id="sClose">Đóng</button>
-    </div>
-  </form>
+<dialog id="quoteDialog">
+<form id="quoteForm">
+  <div class="dialog-head"><h2 id="quoteHeading"></h2><button type="button" class="close" data-close="quoteDialog" data-aria="close">×</button></div>
+  <div class="dialog-body">
+    <input type="hidden" id="quoteId">
+    <div class="field-row source-picker"><label><span data-i="source">Tài liệu</span><select id="qSource" required></select></label><button type="button" id="sourceInQuote" data-i="addSource">Tài liệu mới</button></div>
+    <label><span data-i="verbatim">Nguyên văn</span><textarea id="qText" rows="5" required></textarea></label>
+    <label><span data-i="translation">Bản dịch / Diễn giải</span><textarea id="qTranslation" rows="4"></textarea></label>
+    <div class="form-grid"><label><span data-i="page">Trang</span><input id="qPage" data-ph="pagePh"></label><label><span data-i="role">Vai trò</span><select id="qRole"></select></label><label><span data-i="status">Trạng thái</span><select id="qStatus"></select></label><label><span data-i="usage">Nơi dùng trong luận văn</span><input id="qUsage" data-ph="usagePh"></label></div>
+    <label><span data-i="commentary">Ghi chú / Phản biện</span><textarea id="qNote" class="note-input" rows="4"></textarea></label>
+    <label><span data-i="tags">Tag chủ đề (cách nhau bằng dấu phẩy)</span><input id="qTags" list="tagSuggestions" data-ph="tagsPh"><datalist id="tagSuggestions"></datalist></label>
+    <fieldset><legend data-i="related">Trích dẫn liên quan</legend><input type="search" id="relatedSearch" data-ph="relatedPh" data-aria="related"><div id="relatedChoices" class="related-choices"></div></fieldset>
+    <label class="inline-check"><input id="qPinned" type="checkbox"><span data-i="pin">Ghim</span></label>
+  </div>
+  <div class="dialog-foot"><button type="button" data-close="quoteDialog" data-i="cancel">Hủy</button><button class="primary" type="submit" data-i="saveQuote">Lưu trích dẫn</button></div>
+</form>
 </dialog>
 
-<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<dialog id="sourceDialog">
+<form id="sourceForm">
+  <div class="dialog-head"><h2 id="sourceHeading"></h2><button type="button" class="close" data-close="sourceDialog" data-aria="close">×</button></div>
+  <div class="dialog-body">
+    <input type="hidden" id="sourceId">
+    <label><span data-i="doi">DOI / URL</span><div class="field-row"><input id="sDoi" placeholder="10.1234/abc"><button type="button" id="fetchDoi" data-i="fetchDoi">Tự động lấy thông tin</button></div></label>
+    <label><span data-i="title">Nhan đề</span><input id="sTitle" required></label>
+    <label><span data-i="authors">Tác giả</span><input id="sAuthors" data-ph="authorsPh"></label>
+    <div class="form-grid"><label><span data-i="year">Năm</span><input id="sYear" inputmode="numeric" placeholder="2025"></label><label><span data-i="language">Ngôn ngữ</span><select id="sLang"></select></label></div>
+    <label><span data-i="publication">Tạp chí / Nhà xuất bản</span><input id="sPublication"></label>
+  </div>
+  <div class="dialog-foot"><button type="button" data-close="sourceDialog" data-i="cancel">Hủy</button><button type="submit" class="primary" data-i="saveSource">Lưu tài liệu</button></div>
+</form>
+</dialog>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
-<script src="app.js"></script>
+<dialog id="dataDialog">
+  <div class="dialog-head"><h2 data-i="data">Nhập / xuất dữ liệu</h2><button class="close" data-close="dataDialog" data-aria="close">×</button></div>
+  <div class="dialog-body">
+    <label><span data-i="exportScope">Phạm vi xuất</span><select id="exportScope"><option value="all" data-i="allData">Toàn bộ dữ liệu</option><option value="filtered" data-i="filteredData">Theo bộ lọc hiện tại</option></select></label>
+    <div class="export-grid"><button data-export="csv"><strong>CSV</strong><small data-i="csvDesc">Bảng trích dẫn</small></button><button data-export="md"><strong>Markdown</strong><small data-i="mdDesc">Sổ tay dạng văn bản</small></button><button data-export="bib"><strong>BibTeX</strong><small data-i="bibDesc">Tài liệu nguồn cho Zotero</small></button><button data-export="json"><strong>JSON</strong><small data-i="jsonDesc">Sao lưu dữ liệu</small></button></div>
+    <hr><label><span data-i="importMode">Chế độ nhập JSON</span><select id="importMode"><option value="merge" data-i="merge">Gộp dữ liệu</option><option value="replace" data-i="replace">Khôi phục (thay thế)</option></select></label>
+    <button id="importBtn" data-i="importJson">Chọn file JSON</button><input type="file" id="importFile" accept=".json,application/json" hidden>
+    <p class="muted small" data-i="backupHint">Hãy sao lưu JSON thường xuyên, nhất là trước khi xóa dữ liệu trình duyệt.</p>
+  </div>
+  <div class="dialog-foot"><button data-close="dataDialog" data-i="close">Đóng</button></div>
+</dialog>
+
+<dialog id="syncDialog">
+<form id="syncForm">
+  <div class="dialog-head"><h2 data-i="syncSettings">Cài đặt đồng bộ</h2><button type="button" class="close" data-close="syncDialog" data-aria="close">×</button></div>
+  <div class="dialog-body">
+    <p data-i="syncIntro">Tùy chọn: liên kết project Supabase của bạn và đăng nhập cùng một tài khoản trên các thiết bị. Chỉ dữ liệu văn bản được đồng bộ.</p>
+    <label>SUPABASE_URL<input id="syncUrl" type="url" placeholder="https://xxxxx.supabase.co"></label>
+    <label>SUPABASE_ANON_KEY<input id="syncKey" autocomplete="off" placeholder="anon / publishable key"></label>
+    <label><span data-i="email">Email</span><input id="syncEmail" type="email" autocomplete="email"></label>
+    <label><span data-i="password">Mật khẩu</span><input id="syncPassword" type="password" autocomplete="current-password"></label>
+    <p class="small muted" data-i="syncHint">Chỉ sử dụng anon/publishable key, không sử dụng service_role/secret key. Tạo tài khoản riêng trong Supabase trước. Xem hướng dẫn đi kèm.</p>
+    <p id="syncInfo" role="status" class="sync-info"></p>
+    <div class="field-row"><button type="button" id="syncLogin" class="primary" data-i="login">Kết nối & đăng nhập</button><button type="button" id="syncNow" data-i="syncNow">Đồng bộ ngay</button><button type="button" id="syncOff" data-i="disconnect">Ngắt kết nối</button></div>
+  </div>
+  <div class="dialog-foot"><button type="button" data-close="syncDialog" data-i="close">Đóng</button></div>
+</form>
+</dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="app.js" defer></script>
 </body>
 </html>
